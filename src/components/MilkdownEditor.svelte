@@ -457,14 +457,6 @@
     }
   }
 
-  // Milkdown keeps a parsed list's `spread` as the string "true"/"false", which the Markdown
-  // serializer ignores, so every edited list was saved loose (a blank line between items).
-  function joinParsedSpread(left: any, right: any, parent: any) {
-    if (typeof parent.spread !== 'string') return;
-    if (left.type === 'paragraph' && right.type === 'paragraph') return;
-    return parent.spread === 'true' ? 1 : 0;
-  }
-
   async function setup() {
     if (!browser || !root) return;
 
@@ -496,7 +488,7 @@
           ctx.set(rootCtx, root);
           ctx.set(defaultValueCtx, value);
           ctx.update(editorViewOptionsCtx, (options:any)=>({...options,editable:()=>!readonly,attributes:{...options.attributes,spellcheck:'false',autocorrect:'off',autocapitalize:'off'}}));
-          ctx.update(remarkStringifyOptionsCtx, (options:any)=>({...options,bullet:'-',join:[...(options.join??[]),joinParsedSpread]}));
+          ctx.update(remarkStringifyOptionsCtx, (options:any)=>({...options,bullet:'-'}));
         })
         .use(commonmark)
         .use(gfm)
