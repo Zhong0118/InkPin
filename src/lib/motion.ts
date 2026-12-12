@@ -9,17 +9,17 @@ export function motionReduced() {
   return document.documentElement.dataset.motion === "reduce" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 /** Shared durations (ms), mirrored by --motion-fast / --motion in theme.css. */
-export const MOTION_FAST = 140, MOTION = 220;
+export const MOTION_FAST = 120, MOTION = 180;
 
 /** Menus and popovers settle in like a pane of glass: a short drop and grow, then rest. */
 export function reveal(_node: Element): TransitionConfig {
-  return { duration: motionReduced() ? 0 : 180, easing: cubicOut,
-    css: (t) => `opacity: ${Math.min(1, t * 1.6)}; transform: translateY(${(1 - t) * -4}px) scale(${0.96 + t * 0.04})` };
+  return { duration: motionReduced() ? 0 : MOTION_FAST, easing: cubicOut,
+    css: (t) => `opacity: ${Math.min(1, t * 1.6)}; transform: translateY(${(1 - t) * -2}px) scale(${0.985 + t * 0.015})` };
 }
 
 /** Full-pane overlays (Settings, Stats): symmetric in and out scale + fade. */
 export function overlay(_node: Element): TransitionConfig {
-  return { duration: motionReduced() ? 0 : 200, easing: cubicOut,
+  return { duration: motionReduced() ? 0 : MOTION, easing: cubicOut,
     css: (t) => `opacity: ${t}; transform: translateY(${(1 - t) * 5}px) scale(${0.988 + t * 0.012})` };
 }
 

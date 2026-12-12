@@ -126,6 +126,14 @@ export function hasLocalEdits(id: string) {
   const e = edits.get(id);
   return pendingNotes.has(id) || conflicts.has(id) || Boolean(e && e.gen > e.saved);
 }
+// Saves in a webview are serialized. Only report time spent waiting for the
+// actual content write, never the debounce or a geometry-only change.
+const slowSaveListeners = new Set<(id: string | null) => void>();
+export function onSlowSave(listener: (id: string | null) => void) {
+  slowSaveListeners.add(listener);
+  return () => slowSaveListeners.delete(listener);
+}
+
 export function noteConflict(id: string) { return conflicts.get(id); }
 export function onNoteConflict(listener: (id: string) => void) {
   conflictListeners.add(listener); return () => conflictListeners.delete(listener);
@@ -353,7 +361,7 @@ export type SaveScope = "all" | "body" | "window";
 const scopes = new Map<string, SaveScope>();
 const mergeScope = (a: SaveScope | undefined, b: SaveScope): SaveScope => !a || a === b ? b : "all";
 
-export function scheduleNoteSave(note: PinNote, onResult?: (error?: unknown) => void, scope: SaveScope = "all") {
+export function scheduleNoteSave(note: PinNote, onResult?: (error: unknown, scope: SaveScope) => void, scope: SaveScope = "all") {
   const merged = mergeScope(pendingNotes.has(note.id) ? scopes.get(note.id) : undefined, scope);
   if (scope !== "window") { markEdited(note.id); pendingGen.set(note.id, editState(note.id).gen); }
   pendingNotes.set(note.id, { ...note, window: { ...note.window } });
@@ -364,8 +372,8 @@ export function scheduleNoteSave(note: PinNote, onResult?: (error?: unknown) => 
     setTimeout(() => {
       timers.delete(note.id);
       void flushNoteSave(note.id).then(() => {
-        if (!pendingNotes.has(note.id)) onResult?.();
-      }).catch((error) => onResult?.(error));
+        if (!pendingNotes.has(note.id)) onResult?.(undefined, merged);
+      }).catch((error) => onResult?.(error, merged));
     }, SAVE_DELAY),
   );
 }
@@ -410,6 +418,11 @@ async function saveOne(id: string) {
     : scope === "body" ? { title: next.title, content: next.content }
     : { title: next.title, content: next.content, window: next.window };
   let result: PinNote;
+  let delayed = false;
+  const timer = scope === "window" ? undefined : setTimeout(() => {
+    delayed = true;
+    slowSaveListeners.forEach(report => report(id));
+  }, 600);
   try {
     // Only a new note needs the full record; every other save sends just its fields.
     result = await invoke<PinNote>("note_operation", { request: {
@@ -422,6 +435,9 @@ async function saveOne(id: string) {
       if (remote) { setConflict(id, remote); throw new NoteConflictError(id); }
     }
     throw error;
+  } finally {
+    clearTimeout(timer);
+    if (delayed) slowSaveListeners.forEach(report => report(null));
   }
   if (result) {
     // A geometry write can observe another window's newer body before the editor receives it.

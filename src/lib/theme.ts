@@ -37,8 +37,8 @@ export function applyAppearance(next: AppearanceSettings, persist = true, syncNa
   const level = effectiveGlass(next);
   const glass = level / 100;
   root.style.setProperty('--glass-chrome', level === 0 ? '100%' : `${Math.round((0.82 - 0.64 * glass) * 100)}%`);
-  root.style.setProperty('--glass-page', level === 0 ? '100%' : `${Math.round((0.92 - 0.44 * glass) * 100)}%`);
-  root.style.setProperty('--glass-note', level === 0 ? '100%' : `${Math.round((0.9 - 0.46 * glass) * 100)}%`);
+  root.style.setProperty('--glass-page', level === 0 ? '100%' : `${Math.round((0.97 - 0.19 * glass) * 100)}%`);
+  root.style.setProperty('--glass-note', level === 0 ? '100%' : `${Math.round((0.96 - 0.24 * glass) * 100)}%`);
   root.style.setProperty('--editor-font-size', `${next.editorFontSize ?? 14}px`);
   // Native chrome (title bar, menus, vibrancy tint) follows the same theme.
   if (syncNativeTheme && isNativeApp()) void getCurrentWindow().setTheme(next.theme === 'system' ? null : next.theme).catch(() => undefined);

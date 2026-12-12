@@ -16,6 +16,7 @@
    if(state.failWrites)throw new Error('模拟磁盘写入失败');
    const r=args.request;let n=state.notes[r.id];
    if(r.op==='focus')return n;
+   if(r.op==='window'){n.window=r.patch.window;return structuredClone(n);}
    if(r.op==='appearance'){Object.assign(n,r.patch);return structuredClone(n);}
    if(r.op==='create')n={...r.note,revision:0};
    else if(n.revision!==r.expectedRevision)throw new Error('VERSION_CONFLICT');
@@ -31,6 +32,7 @@
   if(cmd==='plugin:event|listen'){listeners.set(++serial,args);return serial;}
   if(cmd==='plugin:event|unlisten'){listeners.delete(args.eventId);return;}
   if(cmd==='plugin:event|emit'){state.emit(args.event,args.payload);return;}
+  if(cmd==='plugin:event|emit_to'&&args.event==='release-note-editor'){state.emit('note-editor-released',{id:args.payload.id,ok:true});return;}
   if(cmd==='plugin:window|available_monitors')return [{name:'Test display',scaleFactor:1,position:{x:0,y:0},size:{width:1920,height:1080},workArea:{position:{x:0,y:30},size:{width:1920,height:1000}}}];
   if(cmd==='plugin:window|outer_position')return {x:300,y:240};
   if(cmd==='plugin:window|outer_size'||cmd==='plugin:window|inner_size')return {width:960,height:660};

@@ -307,7 +307,7 @@
   button:active { transform: scale(.96); }
   .color-btn { width: 24px; height: 24px; justify-content: center; padding: 0; }
   .color-btn:hover { background: var(--hover-strong); }
-  .color-btn i { width: 12px; height: 12px; clip-path: var(--px-cut); box-shadow: inset 0 0 0 1px var(--hairline); }
+  .color-btn i { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--hairline); }
   .dest-btn { padding: 4px 8px; background: var(--fill); color: var(--text); }
   .dest-btn:hover { background: var(--hover-strong); }
   .dest-btn.desktop { background: var(--accent-soft); color: var(--accent); }

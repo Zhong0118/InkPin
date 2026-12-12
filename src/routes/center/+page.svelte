@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import CenterWindowMenu from '../../components/CenterWindowMenu.svelte';
-  import { slide } from 'svelte/transition';
+  import { fly, slide } from 'svelte/transition';
   import { invoke } from '@tauri-apps/api/core';
   import { listen, emit, emitTo } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -15,11 +15,11 @@
   import MilkdownEditor from '../../components/MilkdownEditor.svelte';
   import SourceEditor from '../../components/SourceEditor.svelte';
   import TemplateDialog from '../../components/TemplateDialog.svelte';
-  import { createNote, loadNotes, notesSnapshot, receiveNoteChange, saveNoteNow, scheduleNoteSave, flushNoteSave, noteOperation, markEdited, markSettled, classifyChange, noteConflict, onNoteConflict, keepLocalVersion, takeRemoteVersion, NoteConflictError, type PinNote, type WireNoteChange } from '$lib/notesStore';
+  import { createNote, loadNotes, notesSnapshot, receiveNoteChange, saveNoteNow, scheduleNoteSave, flushNoteSave, noteOperation, markEdited, markSettled, classifyChange, noteConflict, onNoteConflict, onSlowSave, keepLocalVersion, takeRemoteVersion, NoteConflictError, type PinNote, type WireNoteChange } from '$lib/notesStore';
   import DraftBanner from '../../components/DraftBanner.svelte';
   import { openNoteWindow, findNoteWindow } from '$lib/noteWindows';
   import { openQuickCapture } from '$lib/quickWindow';
-  import { requestWindowVisibility } from '$lib/windowVisibility';
+  import { requestWindowVisibility, shownDesktopNotes } from '$lib/windowVisibility';
   import { loadSettings, saveSettings, isMacPlatform, shortcutLabel } from '$lib/settings';
   import { registerGlobalShortcuts, unregisterGlobalShortcuts } from '$lib/shortcuts';
   import CenterSettings from '../../components/CenterSettings.svelte';
@@ -27,7 +27,7 @@
   import { defaultSettings, type AppSettings } from '$lib/settings';
   import { save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { defaultMarkdownFilename } from '$lib/filename';
-  import { reveal, popup, shift, motionReduced } from '$lib/motion';
+  import { reveal, popup, shift, motionReduced, MOTION } from '$lib/motion';
   import { sparkle, centerOf } from '$lib/celebrate';
   import { tick as settled } from 'svelte';
   import { createQuitGuard } from '$lib/quitGuard';
@@ -88,6 +88,7 @@
   let overflowTrigger = $state<HTMLButtonElement>();
   let tabsOverflowOpen = $state(false);
   let ctxMenu = $state<{ kind: 'row' | 'tab'; id: string; x: number; y: number } | null>(null);
+  let slowSave = $state<string | null>(null);
   let status = $state('正在加载…');
   let busy = $state(false);
   let revision = $state(0);
@@ -143,10 +144,50 @@
     prune(all);
     due = notes.filter(n => n.lifecycle === 'active' && isDue(n.reminder));
   }
-  async function run(action: () => Promise<void>) {
+  // Only navigation coalesces. Mutations still run once, and a failed save
+  // cancels the pending selection without leaving the draft.
+  let pendingSelection = $state('');
+  let list: HTMLDivElement;
+  const highlighted = $derived(pendingSelection || selected);
+  // Move the highlight only. Leave text and hit targets in place during rapid clicks.
+  $effect.pre(() => {
+    const id = highlighted;
+    if (!id || !list || motionReduced()) return;
+    const from = list.querySelector('.selection')?.getBoundingClientRect();
+    if (!from?.height) return;
+    void settled().then(() => {
+      if (highlighted !== id) return;
+      const marker = list?.querySelector('.selection');
+      if (!marker) return;
+      const to = marker.getBoundingClientRect();
+      const dy = from.top - to.top;
+      if (!to.height || !dy || Math.abs(dy) > list.clientHeight) return;
+      marker.animate([
+        { transform: `translateY(${dy}px) scaleY(${from.height / to.height})` },
+        { transform: 'none' },
+      ], { duration: MOTION, easing: 'cubic-bezier(.2,.85,.25,1)' });
+    });
+  });
+
+  function requestSelect(id: string) {
+    pendingSelection = id;
+    if (!busy) void run();
+  }
+  async function run(action?: () => Promise<void>) {
     if (busy) return;
     busy = true;
-    try { await action(); } catch (e) { status = errorText(e); } finally { busy = false; }
+    try {
+      if (action) await action();
+      if (pendingSelection) {
+        await select();
+        if (narrow && selected === pendingSelection) sidebar = false;
+      }
+    } catch (e) {
+      status = errorText(e);
+    } finally {
+      pendingSelection = '';
+      busy = false;
+    }
   }
   /** Save the open draft now (switch, handoff, window change, quit). A failure keeps the draft and throws. */
   async function persist() {
@@ -163,11 +204,13 @@
     try { await persist(); return true; }
     catch (e) { status = e instanceof NoteConflictError ? '先处理这张便签的版本冲突，再切换' : e instanceof CompositionPendingError ? e.message : '草稿未保存，仍停留在这张便签'; return false; }
   }
-  async function select(id: string, force = false) {
-    if (id === selected && draft && !force) { menu = false; return; }
+  async function select(target?: string, force = false) {
+    if ((target ?? pendingSelection) === selected && draft && !force) { menu = false; return; }
     if (!await leaveDraft()) return;
-    const note = (await notesSnapshot()).notes[id];
-    if (!note) return;
+    const file = await notesSnapshot();
+    const id = target ?? pendingSelection;
+    const note = file.notes[id];
+    if (!note || (id === selected && draft && !force)) return;
     selected = id;
     if (draft?.id !== id) bookmark = undefined;
     resumeEditor(note);
@@ -184,7 +227,7 @@
     const id = draft.id;
     scheduleNoteSave(draft, e => {
       if (draft?.id !== id) return;
-      if (!e) { saveError = ''; status = '已保存'; }
+      if (!e) saveError = '';
       else if (!(e instanceof NoteConflictError)) saveError = errorText(e);
     }, 'body');
   }
@@ -262,11 +305,11 @@
       const next = moveCompletedToBottom(draft.content);
       if (next !== draft.content) {
         update({ content: next });
-        status = '已完成项已移至底部';
-      } else status = '已完成项已在底部';
+        status = '已将完成项移到底部';
+      } else status = '完成项已在底部';
       return;
     }
-    status = editor?.moveCompletedBottom() ? '已完成项已沉底 · 可撤销' : '已完成项已在底部';
+    status = editor?.moveCompletedBottom() ? '已将完成项移到底部 · 可撤销' : '完成项已在底部';
   }
   async function rolloverOpenTasks() {
     if (!draft) return;
@@ -506,14 +549,26 @@
       await refresh();
     }
   }
+  // Hiding the desktop editor flushes its draft. Only retire the window once
+  // the new location has been written, and preserve intentionally hidden notes.
+  async function changeLocation(id: string, op: string) {
+    const win = await findNoteWindow(id);
+    const wasShown = win && (await shownDesktopNotes()).has(id);
+    if (win) await requestWindowVisibility(win.label, false);
+    try {
+      const note = (await loadNotes()).notes[id];
+      if (!note) throw new Error('便签已不存在');
+      await noteOperation(note, op);
+    } catch (error) {
+      if (win && wasShown) await requestWindowVisibility(win.label, true).catch(() => {});
+      throw error;
+    }
+    if (win) await win.destroy().catch(() => {});
+  }
   async function recall() {
     if (!draft) return;
     const id = draft.id;
-    const win = await findNoteWindow(id);
-    if (win) await requestWindowVisibility(win.label, false);
-    const note = (await loadNotes()).notes[id];
-    await noteOperation(note, 'center');
-    if (win) await win.destroy().catch(() => {});
+    await changeLocation(id, 'center');
     await select(id, true);
     status = '已收回中心 · 编辑历史从此处重新开始';
   }
@@ -524,18 +579,10 @@
     ctxMenu = null;
     if (op === 'purge' && !window.confirm('永久删除这张便签？此操作无法撤销。')) return;
     if (draft?.id === id) await persist();
-    if (op === 'archive' || op === 'trash') {
-      leavingId = id;
-      if (!motionReduced()) await new Promise(r => setTimeout(r, 220));
-    }
+    if (op === 'archive' || op === 'trash') leavingId = id;
     try {
-      const win = await findNoteWindow(id);
-      if (win) await requestWindowVisibility(win.label, false);
-      const note = (await loadNotes()).notes[id];
-      if (!note) return;
-      await noteOperation(note, op);
+      await changeLocation(id, op);
       if (op === 'trash') { trashWobble = true; setTimeout(() => (trashWobble = false), 700); }
-      if (win && ['archive', 'trash', 'restore', 'purge'].includes(op)) await win.destroy().catch(() => {});
       const file = await loadNotes();
       if (op === 'trash' || op === 'archive') {
         const h = file.history?.filter(h => h.note.id === id).at(-1);
@@ -690,7 +737,7 @@
   function dropRow(id: string, index: number | null, target: Element | null) {
     if (index !== null) { order = moveAmong(arranged.map(n => n.id), pageNotes.map(n => n.id), id, index); return; }
     if (target?.closest('[data-drop-desktop]')) void run(async () => { await select(id); await desktop(); });
-    else if (target?.closest('.tabs')) void run(() => select(id));
+    else if (target?.closest('.tabs')) requestSelect(id);
   }
   function dropTab(id: string, index: number | null) { if (index !== null) tabs = moveAmong(tabs, tabs, id, index); }
   function resizeList(event: PointerEvent) {
@@ -757,7 +804,7 @@
     else if (key === '/') { e.preventDefault(); toggleSource(); }
     else if (/^[1-9]$/.test(key) && !e.shiftKey && !e.altKey) {
       const targetTab = tabs[Number(key) - 1];
-      if (targetTab) { e.preventDefault(); void run(() => select(targetTab)); }
+      if (targetTab) { e.preventDefault(); requestSelect(targetTab); }
     }
   }
   function scrollTabStrip(e: WheelEvent) {
@@ -912,7 +959,7 @@
       for (const note of notes.filter(n => n.lifecycle === 'active' && n.placement === 'desktop')) {
         if (!(await invoke<boolean>('startup_hidden'))) await openNoteWindow(note);
       }
-      status = '已就绪';
+      status = '';
       const { perfConfig } = await import('$lib/perf');
       const perf = await perfConfig();
       if (perf.scenario) void import('$lib/perfScenario').then(m => m.runScenario({ select: id => run(() => select(id)) }));
@@ -944,6 +991,7 @@
         draft = structuredClone(n); if (changed) revision++;
       }
     });
+    const stopSaving = onSlowSave(id => slowSave = id);
     const stopConflict = onNoteConflict(id => { if (draft?.id === id) conflict = true; });
     const reminder = listen<{ note: PinNote; error?: string }>('reminder-due', async ({ payload }) => { await refresh(); status = payload.error ? `通知发送失败：${payload.error}` : `提醒：${displayTitle(payload.note.title, payload.note.content)}`; });
     const reminderError = listen<string>('reminder-error', e => { status = `提醒调度失败：${e.payload}`; });
@@ -1047,7 +1095,7 @@
       [changes, newNote, clipboardNote, dockAll, arrangeAll, privacyToggle, quickCaptureEvent, ghostChanged, trayOpen, toggle, settings, settingsChanged, close, quit, cancelled, failed, reminder, reminderError, agentOpen, release, dockHello, dockAction, focus, moved, resized, dragDrop].forEach(p => p.then(f => f()));
       void unregisterGlobalShortcuts(); clearTimeout(handoffTimer); clearInterval(displayTimer); clearInterval(clockTimer);
       window.removeEventListener('blur', staleHover); window.removeEventListener('pointermove', freshHover);
-      stopAppearance(); stopConflict();
+      stopAppearance(); stopConflict(); stopSaving();
     };
   });
 </script>
@@ -1061,9 +1109,9 @@
 {/if}
 <main bind:this={mainEl} class:folded={!sidebar || narrow} class:narrow class:drawer={narrow && sidebar} class:mac class:glass class:settings-open={settingsOpen} class:stats-open={statsOpen || todoBoardOpen} class:resizing style:--list-w="{shownListWidth}px">
   {#if settingsOpen}<CenterSettings initial={settingsCategory} onClose={() => (settingsOpen = false)} {shortcutStatus} onExportCurrent={draft ? () => void exportCurrent() : undefined} />{/if}
-  {#if statsOpen && !settingsOpen}<CenterStats {notes} {openTodos} onClose={() => (statsOpen = false)} onTag={showTag} onOpen={id => { statsOpen = false; void run(() => select(id)); }} />{/if}
-  {#if todoBoardOpen && !settingsOpen && !statsOpen}<TodoBoard {notes} onToggleTask={toggleTaskInNote} onOpenNote={id => { todoBoardOpen = false; void run(() => select(id)); }} onClose={() => (todoBoardOpen = false)} />{/if}
-  {#if paletteOpen}<CommandPalette {notes} commands={paletteCommands} onSelectNote={id => void run(() => select(id))} onClose={() => (paletteOpen = false)} />{/if}
+  {#if statsOpen && !settingsOpen}<CenterStats {notes} {openTodos} onClose={() => (statsOpen = false)} onTag={showTag} onOpen={id => { statsOpen = false; requestSelect(id); }} />{/if}
+  {#if todoBoardOpen && !settingsOpen && !statsOpen}<TodoBoard {notes} onToggleTask={toggleTaskInNote} onOpenNote={id => { todoBoardOpen = false; requestSelect(id); }} onClose={() => (todoBoardOpen = false)} />{/if}
+  {#if paletteOpen}<CommandPalette {notes} commands={paletteCommands} onSelectNote={id => requestSelect(id)} onClose={() => (paletteOpen = false)} />{/if}
   {#if narrow}<button class="scrim" tabindex="-1" aria-label="关闭列表" onclick={() => (sidebar = false)}></button>{/if}
   <aside inert={!sidebar || settingsOpen || statsOpen || todoBoardOpen} aria-hidden={!sidebar || settingsOpen || statsOpen || todoBoardOpen}>
     <div class="side-inner">
@@ -1124,12 +1172,12 @@
           <button type="button" disabled={busy} title="从屏幕右侧整齐排列桌面便签" onclick={() => void run(arrangeDesktopNotes)}><LayoutGrid size={13} />整齐排列</button>
         </div>
       {/if}
-      <div class="list" use:sortable={{ axis: 'y', onDrag: d => (rowDrag = d), onDrop: dropRow }}>
+      <div class="list" bind:this={list} use:sortable={{ axis: 'y', onDrag: d => (rowDrag = d), onDrop: dropRow }}>
         {#each due as item (item.id)}
           <div class="due">
             <div class="due-top">
               <span class="due-bell" aria-hidden="true"><Bell size={13} /></span>
-              <button class="due-title" onclick={() => run(() => select(item.id))}>{displayTitle(item.title, item.content)}</button>
+              <button class="due-title" onclick={() => requestSelect(item.id)}>{displayTitle(item.title, item.content)}</button>
               <button class="due-close" aria-label="关闭提醒" title="关闭提醒" onclick={() => run(() => snoozeDue(item.id, null))}><X size={13} /></button>
             </div>
             {#if item.reminder}<small>{reminderFeedback(item.reminder)}</small>{/if}
@@ -1143,11 +1191,12 @@
         {#each pageNotes as note, i (note.id)}
           {@const info = summary(note)}{@const tasks = info.tasks}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div animate:shift class="note-row-wrap" data-sort-id={note.id} class:after-starred={pageStart + i === starredSplitIndex} class:fresh={freshId === note.id} class:leaving={leavingId === note.id}
+          <div animate:shift class="note-row-wrap" data-sort-id={note.id} class:after-starred={pageStart + i === starredSplitIndex} class:fresh={freshId === note.id} out:fly={{ x: -12, duration: leavingId === note.id && !motionReduced() ? 140 : 0 }}
             oncontextmenu={e => openContextMenu(e, 'row', note.id)}>
-            <button class="note-row" class:chosen={selected === note.id} class:on-desktop={note.placement === 'desktop' && note.lifecycle === 'active'}
+            <button class="note-row" class:chosen={highlighted === note.id} class:on-desktop={note.placement === 'desktop' && note.lifecycle === 'active'}
               aria-current={selected === note.id ? 'true' : undefined}
-              onclick={() => run(async () => { await select(note.id); if (narrow) sidebar = false; })}>
+              onclick={() => requestSelect(note.id)}>
+              {#if highlighted === note.id}<i class="selection" aria-hidden="true"></i>{/if}
               <span class="row-heading">
                 <i class="note-dot" style:background={noteDot(note.theme, note.customColor)}></i>
                 <b>{#each highlightParts(info.title, query) as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</b>
@@ -1203,7 +1252,7 @@
     style:--note-tint={draft ? noteTint(draft.theme, draft.customColor) : undefined}
     style:--pin-accent={draftAccent ?? undefined}
     style:--pin-on-accent={draft?.theme === 'ink' || dark ? '#0b1530' : '#ffffff'}
-    inert={busy || settingsOpen || statsOpen || todoBoardOpen}>
+    inert={settingsOpen || statsOpen || todoBoardOpen}>
     <header class="tabs" data-tauri-drag-region>
       <button class="list-toggle" aria-label={sidebar ? '隐藏列表' : '显示列表'} title={sidebar ? '隐藏列表' : '显示列表'} onclick={() => (sidebar = !sidebar)}><PanelLeft size={16} /></button>
       <div class="tab-strip" bind:this={tabStrip} class:fade-left={tabEdges.left} class:fade-right={tabEdges.right} data-tauri-drag-region onwheel={scrollTabStrip} onscroll={e => measureTabEdges(e.currentTarget)} use:sortable={{ axis: 'x', onDrop: dropTab }}>
@@ -1213,11 +1262,11 @@
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="tab" data-sort-id={id} class:current={selected === id} class:inactive={tabNote && tabNote.lifecycle !== 'active'} animate:shift
             oncontextmenu={e => openContextMenu(e, 'tab', id)}>
-            <button class="tab-title" title={tabLabel} aria-current={selected === id ? 'true' : undefined} onclick={() => run(() => select(id))}>
+            <button class="tab-title" title={tabLabel} aria-current={selected === id ? 'true' : undefined} onclick={() => requestSelect(id)}>
               {#if tabNote?.lifecycle === 'archived'}<Archive size={11} class="tab-state" />{:else if tabNote?.lifecycle === 'trash'}<Trash2 size={11} class="tab-state" />{/if}
               <span>{tabLabel}</span>
             </button>
-            <button class="tab-close" aria-label="关闭标签页" onclick={() => run(() => closeTab(id))}><X size={13} /></button>
+            <button class="tab-close" disabled={busy} aria-label="关闭标签页" onclick={() => run(() => closeTab(id))}><X size={13} /></button>
           </div>
         {/each}
       </div>
@@ -1230,7 +1279,7 @@
             <div class="menu overflow-menu" role="menu" tabindex="-1" use:popup={{ close: () => (tabsOverflowOpen = false), trigger: overflowTrigger }} transition:reveal>
               {#each tabs as id (id)}
                 {@const tabNote = notes.find(n => n.id === id)}
-                <button role="menuitem" class:chosen={selected === id} aria-current={selected === id ? 'true' : undefined} onclick={() => { tabsOverflowOpen = false; void run(() => select(id)); }}>
+                <button role="menuitem" class:chosen={selected === id} aria-current={selected === id ? 'true' : undefined} onclick={() => { tabsOverflowOpen = false; requestSelect(id); }}>
                   <i class="note-dot" style:background={tabNote ? noteDot(tabNote.theme, tabNote.customColor) : '#a1a1aa'}></i>
                   <span class="grow">{tabNote ? displayTitle(tabNote.title, tabNote.content) : '未命名便签'}</span>
                   {#if selected === id}<Check size={13} />{/if}
@@ -1240,7 +1289,7 @@
           {/if}
         </div>
       {/if}
-      <div class="window-tools">
+      <div class="window-tools" inert={busy}>
         {#if !narrow}
         <button class="theme-switch" class:dark role="switch" aria-checked={dark} aria-label="深色模式" title={dark ? '切换到浅色' : '切换到深色'} onclick={e => void toggleTheme(e)}><span class="knob">{#if dark}<Moon size={11} />{:else}<Sun size={11} />{/if}</span></button>
         <button class="pin" class:on={form.pinned} aria-pressed={form.pinned} aria-label={form.pinned ? '取消窗口置顶' : '窗口置顶'} title={form.pinned ? '取消窗口置顶' : '窗口置顶'} onclick={() => form.setPinned(!form.pinned)}><PixelMark variant="pin" size={16} filled={form.pinned} /></button>
@@ -1254,7 +1303,7 @@
         {/if}
       </div>
     </header>
-    <div class="work-body">
+    <div class="work-body" inert={busy}>
       {#if draft}
         <div class="title-row" class:no-tags={!draft.tags?.length && tagDraft === null}>
           <input aria-label="便签标题" placeholder={displayTitle(draft.title, draft.content)} value={draft.title} readonly={!editable} oninput={e => update({ title: e.currentTarget.value })} />
@@ -1271,15 +1320,15 @@
             {#if menu}
               <div class="menu more-menu" use:popup={{ close: () => (menu = false), trigger: moreTrigger }} transition:reveal role="menu" tabindex="-1">
                 {#if draft.lifecycle === 'active'}
-                  <button role="menuitem" onclick={() => { menu = false; reminderOpen = true; }}><Bell size={14} />设置提醒</button>
+                  <button role="menuitem" onclick={() => { menu = false; reminderOpen = true; }}><Bell size={14} />设置提醒…</button>
                   {#if editable}
-                    <button role="menuitem" onclick={() => { menu = false; editor?.flush(); templatesOpen = true; }}><LayoutTemplate size={14} />模板</button>
+                    <button role="menuitem" onclick={() => { menu = false; editor?.flush(); templatesOpen = true; }}><LayoutTemplate size={14} />模板…</button>
                     <button role="menuitem" onclick={() => { menu = false; toggleSource(); }}><Code2 size={14} />{sourceMode ? '返回可视化编辑' : 'Markdown 源码'}</button>
                   {/if}
                   <button role="menuitem" onclick={() => { menu = false; void persist().catch(() => undefined).then(() => (versionsOpen = true)); }}><History size={14} />历史版本</button>
                   <button role="menuitem" onclick={() => { menu = false; if (draft) void copyNoteMarkdown(draft.id); }}><Copy size={14} />复制正文</button>
-                  <button role="menuitem" onclick={() => { menu = false; void exportCurrent(); }}><Download size={14} />导出 Markdown</button>
-                  {#if editable && progress.done > 0 && progress.done < progress.total}<button role="menuitem" onclick={() => { moveCompletedBottomAction(); menu = false; }}><ArrowDownToLine size={14} />已完成项沉底</button>{/if}
+                  <button role="menuitem" onclick={() => { menu = false; void exportCurrent(); }}><Download size={14} />导出 Markdown…</button>
+                  {#if editable && progress.done > 0 && progress.done < progress.total}<button role="menuitem" onclick={() => { moveCompletedBottomAction(); menu = false; }}><ArrowDownToLine size={14} />已完成项移到底部</button>{/if}
                   {#if progress.total - progress.done > 0}<button role="menuitem" onclick={() => { menu = false; void run(rolloverOpenTasks); }}><CornerDownRight size={14} />未完成项转到新便签</button>{/if}
                   {#if editable && !sourceMode && progress.done < progress.total}<button role="menuitem" onclick={() => { editor?.completeAll(); menu = false; }}><CheckCheck size={14} />全部标为完成（可撤销）</button>{/if}
                   <hr aria-hidden="true" />
@@ -1348,7 +1397,7 @@
         </div>
       {/if}
       <div class="status" role="status">
-        <span class="status-left">{status}{#if undo}<button onclick={() => run(undoLast)}>撤销移除</button>{/if}</span>
+        <span class="status-left">{slowSave === selected ? '正在保存…' : status}{#if undo}<button onclick={() => run(undoLast)}>撤销</button>{/if}</span>
         {#if draft}
           <span class="status-right">
             <span>{charCount} 字</span>
@@ -1456,7 +1505,7 @@
   input:focus { box-shadow: 0 1px var(--accent); }
   button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 0; border-radius: var(--radius-sm); background: transparent; color: inherit; padding: 6px 8px; font: inherit; cursor: pointer; transition: background var(--motion-fast), color var(--motion-fast), transform var(--motion-fast); }
   button:hover { background: var(--hover); }
-  button:active { transform: scale(.96); }
+  button:active { transform: scale(.98); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   button:disabled { opacity: .5; cursor: wait; }
 
@@ -1492,14 +1541,14 @@
   .list-pages { display: flex; justify-content: space-between; align-items: center; padding: 4px 12px; color: var(--muted); font-size: 12px; }
   .note-row-wrap.after-starred { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--hairline); }
   .note-row-wrap.after-starred .row-quick { top: 14px; }
-  .note-row-wrap.fresh { animation: row-in var(--motion-celebrate) var(--ease-spring); }
-  .note-row-wrap.leaving { animation: row-out 220ms var(--ease-out) forwards; pointer-events: none; }
-  @keyframes row-in { from { opacity: 0; transform: translateY(-10px) scale(.97); } }
-  @keyframes row-out { to { opacity: 0; transform: translateX(-24px); } }
+  .note-row-wrap.fresh { animation: row-in var(--motion) var(--ease-out); }
+  @keyframes row-in { from { opacity: 0; transform: translateY(-4px) scale(.99); } }
 
   .note-row { position: relative; display: block; width: 100%; text-align: left; padding: 8px 10px; border-radius: var(--px-radius);
     transition: background var(--motion-fast), color var(--motion-fast), box-shadow var(--motion-fast), transform 100ms ease; }
-  .note-row.chosen, .menu button.chosen { background: var(--px-selected); color: var(--text-strong); box-shadow: var(--px-selected-edge); }
+  .note-row.chosen { isolation: isolate; color: var(--text-strong); background: transparent; }
+  .note-row .selection, .menu button.chosen { background: var(--px-selected); color: var(--text-strong); box-shadow: var(--px-selected-edge); }
+  .note-row .selection { position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: -1; transform-origin: top; }
   .note-row.chosen .row-heading b { font-weight: 650; }
   .note-row:active { transform: scale(.99); }
   .note-row.on-desktop::before { content: ''; position: absolute; left: 0; top: 9px; bottom: 9px; width: 2px; background: color-mix(in srgb, var(--accent) 55%, transparent); pointer-events: none; }
@@ -1520,6 +1569,7 @@
     box-shadow: 0 1px 4px #00000018; opacity: 0; pointer-events: none; transition: opacity var(--motion-fast);
   }
   .note-row-wrap:hover .row-quick, .row-quick:focus-within { opacity: 1; pointer-events: auto; }
+  .note-row-wrap:hover:has(.row-quick) time, .note-row-wrap:has(.row-quick:focus-within) time { opacity: 0; }
   .row-quick button { width: 22px; height: 22px; padding: 0; border-radius: 4px; color: var(--muted); }
   .row-quick button:hover { background: var(--hover-strong); color: var(--text); }
   .row-quick button.lit { color: #e9a23b; }
@@ -1539,7 +1589,7 @@
   :global(.sort-ghost.settling) { transition: transform var(--motion) var(--ease-out), scale var(--motion) var(--ease-out), box-shadow var(--motion) var(--ease-out) !important; }
   :global(:root[data-sorting]), :global(:root[data-sorting] *) { cursor: grabbing !important; user-select: none !important; }
   .desktop.drop-target { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
-  .note-dot { display: inline-block; width: 8px; height: 8px; flex-shrink: 0; clip-path: var(--px-cut); }
+  .note-dot { display: inline-block; width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; }
 
   .desktop-tools { display: flex; gap: 6px; padding: 0 10px 8px; }
   .group-menu { top: 36px; left: 10px; right: 10px; width: auto; max-height: min(360px, 60vh); overflow: auto; transform-origin: top center; }
@@ -1578,9 +1628,9 @@
 
   .tabs { display: flex; align-items: center; gap: 6px; height: 44px; padding: 0 8px; min-width: 0; background: var(--surface-sunken); color: var(--text); border-bottom: 1px solid var(--hairline); transition: padding-left var(--motion) var(--ease-out); }
   main.mac.folded .tabs { padding-left: 84px; }
-  .list-toggle, .window-tools button, .more, .search > button, .overflow-btn { flex: 0 0 28px; width: 28px; height: 28px; padding: 0; border-radius: 50%; color: var(--muted); transition: background var(--motion-fast), color var(--motion-fast), transform 240ms var(--ease-spring); }
+  .list-toggle, .window-tools button, .more, .search > button, .overflow-btn { flex: 0 0 28px; width: 28px; height: 28px; padding: 0; border-radius: 50%; color: var(--muted); transition: background var(--motion-fast), color var(--motion-fast), transform var(--motion-fast) var(--ease-out); }
   .list-toggle:hover, .window-tools button:hover, .more:hover, .search > button:hover, .overflow-btn:hover { color: var(--text); background: var(--hover-strong); }
-  .list-toggle:active, .window-tools button:active, .more:active, .search > button:active, .overflow-btn:active { transform: scale(.92); }
+  .list-toggle:active, .window-tools button:active, .more:active, .search > button:active, .overflow-btn:active { transform: scale(.96); }
   .window-tools button.on, .more[aria-expanded="true"], .overflow-btn[aria-expanded="true"] { color: var(--accent); background: var(--accent-soft); }
   .window-tools button.on:hover, .more[aria-expanded="true"]:hover, .overflow-btn[aria-expanded="true"]:hover { color: var(--accent); background: var(--accent-soft-strong); }
   :global(:root[data-stale-hover]) .window-tools button:not(.on, .theme-switch):hover, :global(:root[data-stale-hover]) .list-toggle:hover { background: transparent; color: var(--muted); }
@@ -1618,11 +1668,11 @@
   .menu button.danger :global(svg) { color: currentColor; }
   .menu hr { margin: 4px 6px; border: 0; border-top: 1px solid var(--hairline); }
 
-  .window-tools .theme-switch { flex: 0 0 34px; width: 34px; height: 20px; margin-right: 4px; padding: 2px; border-radius: var(--px-radius); justify-content: flex-start; background: var(--surface-sunken); box-shadow: inset 0 0 0 1px var(--border); transition: background var(--motion-fast); }
+  .window-tools .theme-switch { flex: 0 0 34px; width: 34px; height: 20px; margin-right: 4px; padding: 2px; border-radius: 999px; justify-content: flex-start; background: var(--surface-sunken); box-shadow: inset 0 0 0 1px var(--border); transition: background var(--motion-fast); }
   .window-tools .theme-switch:hover { background: color-mix(in srgb, var(--text) 16%, transparent); }
   .window-tools .theme-switch.dark { background: var(--accent); }
   .window-tools .theme-switch.dark:hover { background: var(--accent-strong); }
-  .theme-switch .knob { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 1px; background: var(--surface-raised); color: var(--muted); box-shadow: inset 0 -1px 0 var(--border); transition: transform var(--motion-fast) steps(4, end); }
+  .theme-switch .knob { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--surface-raised); color: var(--muted); box-shadow: inset 0 -1px 0 var(--border); transition: transform var(--motion-fast) var(--ease-out); }
   .theme-switch.dark .knob { transform: translateX(14px); color: var(--accent); }
   .window-tools .theme-switch:active { transform: none; }
   .danger { color: var(--danger); }
@@ -1631,12 +1681,12 @@
   .title-row > input { flex: 1; min-width: 0; font-size: 18px; font-weight: 650; background: transparent; color: var(--pin-heading); }
   .title-row > input::placeholder { color: var(--pin-muted); font-weight: 500; opacity: .75; }
   .time { font-size: 11px; color: var(--pin-accent); background: var(--pin-active); }
-  .star { width: 28px; height: 28px; padding: 0; border-radius: 50%; color: var(--pin-muted); transition: background var(--motion-fast), color var(--motion-fast), transform 240ms var(--ease-spring); }
+  .star { width: 28px; height: 28px; padding: 0; border-radius: 50%; color: var(--pin-muted); transition: background var(--motion-fast), color var(--motion-fast), transform var(--motion-fast) var(--ease-out); }
   .star:hover { color: var(--pin-text); }
   .star.on { color: #e9a23b; }
   .star.on :global(svg) { fill: currentColor; }
   .star:global(.pop) :global(svg) { animation: star-pop var(--motion-celebrate) var(--ease-spring); }
-  @keyframes star-pop { from { transform: scale(.5) rotate(-30deg); } }
+  @keyframes star-pop { from { transform: scale(.84) rotate(-8deg); } }
 
   .tag-row { flex: 0 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 22px; margin-top: 2px; transition: opacity var(--motion-fast); }
   .title-row.no-tags .tag-row { opacity: .45; }
@@ -1655,8 +1705,8 @@
 
   .editor-area { display: flex; flex-direction: column; min-height: 0; --banner-inset: max(14px, calc((100% - 852px) / 2)); }
   .editor-area > :global(.banner) { margin-top: 2px; margin-bottom: 6px; }
-  .work-pane { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; animation: pane-in 140ms var(--ease-out); }
-  @keyframes pane-in { from { opacity: 0; transform: translateY(3px); } }
+  .work-pane { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; animation: pane-in var(--motion-fast) var(--ease-out); }
+  @keyframes pane-in { from { opacity: .65; } }
 
   .preview { display: flex; flex-direction: column; min-height: 0; overflow: auto; width: 100%; padding: 0 22px 22px; }
   .preview :global(.editor-layout) { flex: 1; min-height: 0; }

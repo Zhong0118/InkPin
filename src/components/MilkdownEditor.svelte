@@ -571,13 +571,18 @@
   <div class="editor-layout" class:readonly bind:this={layout} onmouseleave={() => (codeHover = null)}>
     {#if progress.total || showTaskInput}
       <div class="task-tools">
-        {#if progress.total}<span class="task-progress"><ListTodo size={13}/>{progress.done===progress.total?'待办已全部完成':'已完成'}<span class="count">{progress.done}/{progress.total}</span></span>{/if}
+        {#if progress.total}<span class="task-progress"><ListTodo size={13}/><span class="progress-label">{progress.done===progress.total?'待办已全部完成':'已完成'}</span><span class="count">{progress.done}/{progress.total}</span></span>{/if}
         {#if justFinishedAll && onArchive && !readonly}
           <button class="archive-prompt" onclick={() => { justFinishedAll = false; onArchive?.(); }}><Archive size={12}/>归档便签</button>
         {/if}
-        {#if !readonly}<button class="add-task" onclick={()=>{showTaskInput=!showTaskInput; if(showTaskInput) requestAnimationFrame(()=>taskField?.focus());}} aria-expanded={showTaskInput}>{#if showTaskInput}<X size={13}/>取消添加{:else}<Plus size={13}/>添加待办{/if}</button>{/if}
+        {#if !readonly}
+          <button class="add-task" title={showTaskInput ? '取消添加' : '添加待办'} onclick={()=>{showTaskInput=!showTaskInput; if(showTaskInput) requestAnimationFrame(()=>taskField?.focus());}} aria-expanded={showTaskInput}>
+            {#if showTaskInput}<X size={13}/>{:else}<Plus size={13}/>{/if}
+            <span>{showTaskInput ? '取消添加' : '添加待办'}</span>
+          </button>
+        {/if}
         {#if progress.total && onReminder}<button aria-label="提醒这张待办便签" title="为这张便签设置提醒" onclick={onReminder}><Bell size={13}/></button>{/if}
-        {#if progress.done > 0 && progress.done < progress.total && !readonly}<button title="已完成项沉底 · 可撤销" aria-label="已完成项沉底" onclick={moveCompletedBottom}><ArrowDownToLine size={13}/></button>{/if}
+        {#if progress.done > 0 && progress.done < progress.total && !readonly}<button title="已完成项移到底部 · 可撤销" aria-label="已完成项移到底部" onclick={moveCompletedBottom}><ArrowDownToLine size={13}/></button>{/if}
         {#if progress.done < progress.total && !readonly}<button title="全部标为完成 · 可撤销" aria-label="全部标为完成" onclick={completeAll}><CheckCheck size={13}/></button>{/if}
       </div>
       {#if progress.total}
@@ -635,7 +640,7 @@
 {/if}
 
 <style>
-  .editor-layout { position: relative; height: 100%; min-height: 0; display: flex; flex-direction: column; }
+  .editor-layout { position: relative; height: 100%; min-height: 0; display: flex; flex-direction: column; container-type: inline-size; }
   .editor-actions {
     position: absolute; z-index: 6; bottom: 10px; right: 20px;
     display: flex; align-items: center; gap: 2px; padding: 2px;
@@ -667,7 +672,7 @@
     /* Same column as the text below: 820px plus the host's 16px padding and 10px scrollbar gutter. */
     box-sizing: border-box; width: 100%; max-width: 862px; margin: 0 auto;
     display: flex; align-items: center; gap: 8px; padding: 5px 26px 4px 16px;
-    color: var(--pin-muted, #737373); font-size: 11px; flex-shrink: 0;
+    color: var(--pin-muted, #737373); font-size: 11px; flex-shrink: 0; white-space: nowrap;
   }
   .task-progress { display: flex; align-items: center; gap: 6px; }
   .count { color: var(--pin-muted, #737373); font-family: var(--font-pixel); font-variant-numeric: tabular-nums; }
@@ -677,8 +682,8 @@
   }
   .task-bar i {
     display: block; height: 100%;
-    background: repeating-linear-gradient(90deg, var(--pin-accent, #2563eb) 0 6px, transparent 6px 8px);
-    transition: width 260ms var(--ease-out), background var(--motion-fast);
+    border-radius: 1px; background: color-mix(in srgb, var(--pin-accent, #2563eb) 70%, transparent);
+    transition: width var(--motion) var(--ease-out), background var(--motion-fast);
   }
   .task-bar i.complete { animation: bar-complete 600ms var(--ease-out); }
   @keyframes bar-complete { 40% { box-shadow: 0 0 8px color-mix(in srgb, var(--pin-accent, #2563eb) 55%, transparent); } }
@@ -694,6 +699,13 @@
   .task-tools button:hover, .task-entry button:hover { background: var(--pin-active, #eff6ff); }
   .task-tools button:active, .task-entry button:active { transform: scale(.96); }
   .task-tools .add-task { margin-left: auto; }
+  @container (max-width: 360px) {
+    .task-tools { gap: 4px; padding-right: 16px; }
+    .progress-label { position: absolute; width: 1px; overflow: hidden; clip-path: inset(50%); }
+  }
+  @container (max-width: 290px) {
+    .add-task span { position: absolute; width: 1px; overflow: hidden; clip-path: inset(50%); }
+  }
   .task-entry {
     box-sizing: border-box; display: grid; grid-template-columns: 1fr auto; gap: 5px;
     width: 100%; max-width: 862px; margin: 4px auto 8px; padding: 0 26px 0 16px;
@@ -814,7 +826,7 @@
     -webkit-mask: var(--px-check-mask) center / 10px no-repeat;
     mask: var(--px-check-mask) center / 10px no-repeat;
     clip-path: inset(0 100% 0 0);
-    transition: clip-path var(--motion-fast) steps(5, end);
+    transition: clip-path var(--motion-fast) var(--ease-out);
   }
 
   .milkdown-host :global(li[data-item-type="task"][data-checked="true"])::before {

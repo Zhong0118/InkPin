@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createQuitGuard } from "$lib/quitGuard";
   import { shortTime } from "$lib/excerpt";
-  import { noteOperation, hasLocalEdits, discardPendingSave, markEdited, markSettled, classifyChange, onNoteConflict, keepLocalVersion, takeRemoteVersion, NoteConflictError } from '$lib/notesStore';
+  import { noteOperation, hasLocalEdits, discardPendingSave, markEdited, markSettled, classifyChange, onNoteConflict, onSlowSave, keepLocalVersion, takeRemoteVersion, NoteConflictError } from '$lib/notesStore';
   import DraftBanner from '../components/DraftBanner.svelte';
   import { edgeTarget, edgeLayout, edgePlacement, dockedEditorBounds } from '$lib/edgeQueue';
   import { reconcileDesktopTakeover, releaseCenterEditor } from '$lib/editorHandoff';
@@ -67,6 +67,7 @@
 
   let transitioning = $state(false);
   let modeChange: Promise<void> | undefined;
+  let requestedCollapsed = $state<boolean>();
   let dragging = false;
   let layingOut = false;
   let relayout = false;
@@ -90,8 +91,8 @@
   let bookmark = $state<Bookmark>();
   function resumeEditor() {
     const incoming = receiveBookmark(note.id, 'desktop');
-    // A live editor still holds its caret; the collapse-time mark is only for a remount.
-    if (!incoming) { if (editorAlive) bookmark = undefined; return; }
+    // A retained editor still needs its scroll position and field focus restored.
+    if (!incoming) return;
     bookmark = incoming;
     sourceMode = incoming.source;
     editorRevision++;
@@ -107,6 +108,7 @@
     if (takeover.contentChanged) editorRevision++;
   }
   let globalSettings = $state<AppSettings>({ ...defaultSettings });
+  let slowSave = $state<string | null>(null);
   let status = $state("正在加载…");
   let ready = $state(false);
   let revealed = $state(false);
@@ -289,11 +291,11 @@
     })().catch(()=>{status='显示器位置恢复失败，请重新显示便签';}));
     const perfHover = listen<{inside:boolean}>('perf-hover', ({payload}) => hoverPreview(payload.inside), { target: win.label });
     const expand = listen<{id:string}>('expand-note-requested', ({payload}) => {
-      if(payload.id === note.id && note.window.collapsed) { toggleCollapsed(); void win.setFocus(); }
+      if(payload.id === note.id) { requestMode(false); void win.setFocus(); }
     });
     // The center asks to take over editing: collapse back to the capsule or edge slot.
     const collapseRequest = listen<{id:string}>('collapse-note-requested', ({payload}) => {
-      if(payload.id === note.id && ready && !note.window.collapsed) toggleCollapsed();
+      if(payload.id === note.id) requestMode(true);
     }, { target: win.label });
     const locate=listen<{id:string}>('locate-note-requested',async({payload})=>{
       if(payload.id!==note.id||!ready)return;
@@ -358,10 +360,11 @@
       status = "保存失败，已取消退出，请重试或导出便签";
     });
 
+    const stopSaving = onSlowSave(id => slowSave = id);
     const stopConflict = onNoteConflict(id => { if (id === note.id) conflict = true; });
 
     return () => {
-      stopConflict();
+      stopConflict(); stopSaving();
       clearTimeout(windowStateTimer);
       clearTimeout(previewTimer); changes.then(f=>f()); expand.then(f=>f()); collapseRequest.then(f=>f()); perfHover.then(f=>f());
       clearTimeout(locateTimer);locate.then(f=>f());
@@ -567,11 +570,10 @@
   // A collapsed note is only an entry point: it writes geometry, never the body.
   function queueNoteSave(scope: SaveScope = note.window.collapsed ? "window" : "all") {
     if (!ready || isDeleting) return;
-    if (scope !== "window") status = "正在保存…";
-    scheduleNoteSave(note, (error) => {
-      if (error instanceof NoteConflictError) status = "版本冲突，草稿已保留";
-      else if (error) { saveError = errorText(error); status = "保存失败，草稿已保留"; }
-      else { saveError = ""; if (scope !== "window") status = "已自动保存"; }
+    scheduleNoteSave(note, (error, savedScope) => {
+      if (error instanceof NoteConflictError) conflict = true;
+      else if (error && savedScope === "window") status = "窗口位置保存失败";
+      else if (savedScope !== "window") saveError = error ? errorText(error) : "";
     }, scope);
   }
 
@@ -948,11 +950,11 @@
       const next = moveCompletedToBottom(note.content);
       if (next !== note.content) {
         updateContent(next);
-        status = "已完成项已移至底部";
-      } else status = "已完成项已在底部";
+        status = "已将完成项移到底部";
+      } else status = "完成项已在底部";
       return;
     }
-    status = editor?.moveCompletedBottom() ? "已完成项已沉底 · 可撤销" : "已完成项已在底部";
+    status = editor?.moveCompletedBottom() ? "已将完成项移到底部 · 可撤销" : "完成项已在底部";
   }
 
   async function rolloverOpenTasks() {
@@ -1086,9 +1088,27 @@
     });
   }
 
-  function toggleCollapsed() {
-    if (!ready || isDeleting || transitioning || modeChange || document.body.inert) return;
-    modeChange = changeWindowMode().finally(() => { modeChange = undefined; });
+  // Coalesce user reversals without running two native animations or handoffs at once.
+  function requestMode(collapsed: boolean) {
+    if (!ready || isDeleting || dragging || document.body.inert) return;
+    if (requestedCollapsed !== undefined) {
+      requestedCollapsed = collapsed;
+      return;
+    }
+    if (transitioning || modeChange || collapsed === Boolean(note.window.collapsed)) return;
+    requestedCollapsed = collapsed;
+    modeChange = (async () => {
+      try {
+        while (requestedCollapsed !== Boolean(note.window.collapsed)) {
+          const before = note.window.collapsed;
+          await changeWindowMode();
+          if (before === note.window.collapsed || !ready || isDeleting || document.body.inert) break;
+        }
+      } finally {
+        requestedCollapsed = undefined;
+        modeChange = undefined;
+      }
+    })();
   }
 
   /** Where the window goes next: its edge slot, a frame opening inward from it, or a free capsule. */
@@ -1121,12 +1141,13 @@
     let current: Bounds | undefined;
     let moved = false;
     try {
-      current = await readWindowBounds();
+      const [bounds, monitors] = await Promise.all([readWindowBounds(), availableMonitors()]);
+      current = bounds;
       const collapsed = !previous.collapsed;
       // Expanding keeps the slot: collapsing again returns to it; only dragging away undocks.
       const edge = dockEdge ?? previous.edge ?? null;
       const saved = { ...rememberBounds(previous, current), edge };
-      const displays = normalizeDisplays(await availableMonitors(), isMacPlatform());
+      const displays = normalizeDisplays(monitors, mac);
       const animate = !reducedMotion();
       if (collapsed) {
         // Persist the live editor before shrinking; a failed write keeps it open.
@@ -1135,6 +1156,7 @@
         check?.();
         ime.assertReady();
         bookmark = departing;
+        if (requestedCollapsed === false) return;
         sendBookmark(note.id, 'center', bookmark);
       } else {
         await claimDesktopEditor(saved, check);
@@ -1147,7 +1169,7 @@
         await tick();
         check?.();
         moved = true;
-        await setWindowBounds(target, true, animate, "inOut", 220);
+        await setWindowBounds(target, true, animate, "inOut", 180);
         note = { ...note, window: next };
       } else {
         // Lay out the header and editor at their final size first; the growing
@@ -1158,14 +1180,13 @@
         opening = true;
         await tick();
         moved = true;
-        await setWindowBounds(target, false, animate, "out", 260);
+        await setWindowBounds(target, false, animate, "out", 220);
       }
       check?.();
       freeze = undefined; opening = false;
       note = { ...note, window: rememberBounds(next, target) };
-      transitioning = false;
-      if (collapsed) releaseEditorLater();
       await saveNoteNow({ ...note }, "window");
+      if (collapsed) releaseEditorLater();
     } catch (error) {
       freeze = undefined; opening = false;
       if (!previous.collapsed) sendBookmark(note.id, 'center');
@@ -1311,7 +1332,8 @@
   {freeze}
   {opening}
   {transitioning}
-  onToggleCollapsed={toggleCollapsed}
+  reversible={requestedCollapsed !== undefined}
+  onToggleCollapsed={() => requestMode(!(requestedCollapsed ?? note.window.collapsed))}
   {edgeHint}
   {edgeOverflow}
   taskProgress={progress}
@@ -1330,6 +1352,7 @@
   title={note.title}
   displayHeading={displayTitle(note.title, note.content)}
   {status}
+  saving={slowSave === note.id && !conflict && !saveError}
   {sourceMode}
   settings={noteSettings}
   onTitleChange={updateTitle}
@@ -1366,7 +1389,7 @@
       <button class="reminder-tag" onclick={()=>reminderOpen=true}>{shortTime(note.reminder.at)}</button>
     {/if}
     {#key `${note.id}-${editorRevision}`}
-      <div style="display: contents" use:restoreBookmark={{ mark: bookmark, done: () => (bookmark = undefined) }}>
+      <div style="display: contents" use:restoreBookmark={{ mark: note.window.collapsed || transitioning ? undefined : bookmark, done: () => (bookmark = undefined) }}>
       {#if sourceMode}
         <SourceEditor bind:this={sourceEditor} value={note.content} onChange={updateContent} />
       {:else}

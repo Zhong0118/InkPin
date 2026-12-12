@@ -53,7 +53,21 @@ export function richPosition(mark?: Bookmark) {
 // Rich initialPosition is applied by Milkdown before it exposes editor-actions.
 // Observe this mount only; a tab switch cancels deferred focus/scroll restoration.
 // `done` runs once the mark is applied, so a later remount does not replay a stale position.
-export function restoreBookmark(node: HTMLElement, { mark, done }: { mark?: Bookmark; done?: () => void } = {}) {
+type RestoreOptions = { mark?: Bookmark; done?: () => void };
+export function restoreBookmark(node: HTMLElement, options: RestoreOptions) {
+  let pending = applyBookmark(node, options);
+  return {
+    update(next: RestoreOptions) {
+      if (next.mark === options.mark) return;
+      pending?.destroy();
+      options = next;
+      pending = applyBookmark(node, next);
+    },
+    destroy() { pending?.destroy(); },
+  };
+}
+
+function applyBookmark(node: HTMLElement, { mark, done }: RestoreOptions) {
   if (!mark) return;
   const restore = () => {
     if (node.closest('[inert]')) return false;

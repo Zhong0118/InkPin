@@ -26,9 +26,11 @@
     /** The frame is growing open: fade the editor in alongside it. */
     opening?: boolean;
     transitioning?: boolean;
+    reversible?: boolean;
     title: string;
     displayHeading?: string;
     status: string;
+    saving: boolean;
     sourceMode: boolean;
     settings: NoteViewSettings;
     onTitleChange: (title: string) => void;
@@ -64,7 +66,7 @@
     onStartResize: (event: PointerEvent, direction: ResizeDirection) => void;
     children: import("svelte").Snippet;
   };
-  let { disabled = false, revealed = false, glass = false, faded = false, ghost = false, collapsed = false, dockedSide, freeze, opening = false, transitioning = false, title, displayHeading, status, sourceMode, settings,
+  let { disabled = false, revealed = false, glass = false, faded = false, ghost = false, collapsed = false, dockedSide, freeze, opening = false, transitioning = false, reversible = false, title, displayHeading, status, saving, sourceMode, settings,
     onTitleChange, onOpacityChange, onTogglePin, onToggleSource, onOpenNotes, onOpenTemplates, onCopy, onExport, onPickColor,
     onDelete, onQuit, onToggleCollapsed = () => {}, onNewNote, onArchive, onReturn, onHover, onReminder, onMoveCompletedBottom, onRolloverTasks, onCompleteAll, onDock, onGhost, locating=false, edgeHint = '', edgeOverflow = 0, taskProgress, reminderDue = false, onStartDrag, onStartResize, children }: Props = $props();
   let visibleStatus = $state(false);
@@ -129,18 +131,23 @@
     const target = event.currentTarget as HTMLElement;
     if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
   }
+  function capsuleKey(event: KeyboardEvent) {
+    if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    if (!event.repeat && (!transitioning || reversible)) onToggleCollapsed();
+  }
   function expandCapsule() {
-    if (!dragged && !transitioning) onToggleCollapsed();
+    if (!dragged && (!transitioning || reversible)) onToggleCollapsed();
     origin = null;
   }
 
   function dragbarDoubleClick(event: MouseEvent) {
-    if (transitioning || (event.target instanceof Element && event.target.closest('button, input'))) return;
+    if ((transitioning && !reversible) || (event.target instanceof Element && event.target.closest('button, input'))) return;
     onToggleCollapsed();
   }
   let wheelTimer: ReturnType<typeof setTimeout>;
   function dragbarWheel(event: WheelEvent) {
-    if (!event.altKey || !onOpacityChange) return;
+    if (!event.altKey || !onOpacityChange || transitioning || !event.deltaY) return;
     event.preventDefault();
     const delta = event.deltaY < 0 ? 0.04 : -0.04;
     const next = Math.round(Math.min(1, Math.max(0.6, settings.opacity + delta)) * 100) / 100;
@@ -179,7 +186,7 @@
         onpointerdown={capsuleDown} onpointermove={capsuleMove} onpointerup={capsuleEnd}
         onpointercancel={capsuleEnd} onlostpointercapture={() => (origin = null)} onclick={expandCapsule}
         onpointerenter={e => onHover?.(true, e.buttons !== 0)} onpointerleave={() => onHover?.(false)}
-        onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); if (!transitioning) onToggleCollapsed(); } }}
+        onkeydown={capsuleKey}
         >
         <i class="tab-accent" class:has-tasks={Boolean(taskProgress?.total)} aria-hidden="true">
           {#if taskProgress?.total}<b class="tab-progress" style:height="{Math.round((taskProgress.done / taskProgress.total) * 100)}%"></b>{/if}
@@ -198,7 +205,7 @@
         onpointerdown={capsuleDown} onpointermove={capsuleMove} onpointerup={capsuleEnd}
         onpointercancel={capsuleEnd} onlostpointercapture={() => (origin = null)} onclick={expandCapsule}
         onpointerenter={e => onHover?.(true, e.buttons !== 0)} onpointerleave={() => onHover?.(false)}
-        onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); if (!transitioning) onToggleCollapsed(); } }}
+        onkeydown={capsuleKey}
         >
         <button class="dot-button" type="button" title="便签颜色" aria-label="便签颜色" onclick={e=>{e.stopPropagation();onPickColor();}}><i class="color-dot" aria-hidden="true"></i></button>
         <span class="capsule-title">{edgeHint || shownTitle}</span>
@@ -208,29 +215,29 @@
         {:else}
           <button class="mini-button" class:on={settings.alwaysOnTop} type="button" aria-pressed={settings.alwaysOnTop}
             title={settings.alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-label={settings.alwaysOnTop?'取消窗口置顶':'窗口置顶'} onclick={e=>{e.stopPropagation();onTogglePin();}}><PixelMark variant="pin" size={14} filled={settings.alwaysOnTop} /></button>
-          <button class="mini-button" type="button" title="展开" aria-label="展开便签" onclick={e=>{e.stopPropagation();if(!transitioning)onToggleCollapsed();}}><Maximize2 size={13} /></button>
+          <button class="mini-button" type="button" title="展开" aria-label="展开便签" onclick={e=>{e.stopPropagation();if(!transitioning || reversible)onToggleCollapsed();}}><Maximize2 size={13} /></button>
         {/if}
       </div>
       {#if statusIsError}
         <span id="capsule-error" class="visually-hidden" role="alert">{status}</span>
       {/if}
     {/if}
-    <header class="dragbar" inert={collapsed || transitioning} aria-hidden={collapsed} role="presentation"
+    <header class="dragbar" inert={collapsed || (transitioning && !reversible)} aria-hidden={collapsed} role="presentation"
       onpointerdown={onStartDrag} ondblclick={dragbarDoubleClick} onwheel={dragbarWheel}>
       <span class="drag-grip" title="拖动便签"><GripVertical size={13}/></span>
-      <button class="dot-button" type="button" title="便签颜色" aria-label="便签颜色" onclick={onPickColor}><i class="color-dot" aria-hidden="true"></i></button>
-      <input class="title-input" aria-label="便签标题" placeholder={shownTitle} value={title}
+      <button class="dot-button" inert={transitioning} type="button" title="便签颜色" aria-label="便签颜色" onclick={onPickColor}><i class="color-dot" aria-hidden="true"></i></button>
+      <input class="title-input" inert={transitioning} aria-label="便签标题" placeholder={shownTitle} value={title}
         oninput={(event) => onTitleChange(event.currentTarget.value)} />
       <div class="header-actions">
-        <button class="pin-button" class:on={settings.alwaysOnTop} type="button" aria-pressed={settings.alwaysOnTop}
+        <button class="pin-button" inert={transitioning} class:on={settings.alwaysOnTop} type="button" aria-pressed={settings.alwaysOnTop}
           title={`${settings.alwaysOnTop ? '取消窗口置顶' : '窗口置顶'}（${pinShortcut}）`} aria-label={settings.alwaysOnTop?'取消窗口置顶':'窗口置顶'} onclick={onTogglePin}>
           <PixelMark variant="pin" size={16} filled={settings.alwaysOnTop} />
         </button>
-        <button bind:this={collapseButton} class="collapse-button" type="button" title="收起便签" aria-label="收起便签" onclick={onToggleCollapsed}>
+        <button bind:this={collapseButton} class="collapse-button" type="button" title={dockedSide ? '收起到屏幕边缘' : '收起为胶囊'} aria-label="收起便签" onclick={onToggleCollapsed}>
           <Minimize2 size={16} />
         </button>
         {#if !collapsed}
-          <Toolbar {sourceMode} opacity={settings.opacity} {onOpacityChange} {onToggleSource} {onOpenNotes}
+          <Toolbar disabled={transitioning} {onPickColor} {sourceMode} opacity={settings.opacity} {onOpacityChange} {onToggleSource} {onOpenNotes}
             {onOpenTemplates} {onCopy} {onExport} {onDelete} {onQuit} {onNewNote} {onArchive} {onReturn} {onReminder} {onMoveCompletedBottom} {onRolloverTasks} {onCompleteAll} {onDock} {onGhost} />
         {/if}
       </div>
@@ -240,6 +247,9 @@
     </div>
     {#if !collapsed && !transitioning}
       <span class="note-fold" aria-hidden="true"><PixelMark variant="fold" size={18} /></span>
+    {/if}
+    {#if saving && !collapsed && !visibleStatus}
+      <div class="saving" role="status">正在保存…</div>
     {/if}
     {#if visibleStatus && !collapsed}
       <div class="status-toast" class:error={statusIsError} role={statusIsError ? "alert" : "status"} transition:reveal>{status}</div>
@@ -260,8 +270,8 @@
   :global(body) { overflow: hidden; color: var(--text); background: transparent; font-family: var(--font); font-size: 14px; line-height: 1.55; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; }
 
   /* ---- Note palette: the note's own colour (a note property) plus shared UI tokens ---- */
-  .window-shell.born.dock-none:not(.collapsed) { animation: note-in 320ms var(--ease-spring); }
-  @keyframes note-in { from { opacity: 0; transform: scale(.96); } }
+  .window-shell.born.dock-none:not(.collapsed) { animation: note-in var(--motion) var(--ease-out); }
+  @keyframes note-in { from { opacity: 0; transform: scale(.985); } }
   @media (prefers-reduced-motion: reduce) { .window-shell.born { animation: none; } }
   .window-shell {
     --pin-dot: #a1a1aa; --pin-bg: #ffffff; --pin-header: color-mix(in srgb, var(--pin-text) 2.5%, var(--pin-bg));
@@ -297,7 +307,7 @@
 
   /* ---- Frame and shadow levels ---- */
   .note-window {
-    position: relative; display: grid; grid-template-rows: 40px minmax(0, 1fr); width: 100%; height: 100%;
+    position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 40px minmax(0, 1fr); width: 100%; height: 100%;
     border: 1px solid var(--pin-border); border-radius: var(--radius-lg); overflow: hidden;
     color: var(--pin-text);
     background: color-mix(in srgb, var(--pin-bg) calc(var(--pin-opacity) * 100%), transparent);
@@ -313,7 +323,7 @@
   }
   /* When macOS frosted vibrancy runs behind the note, let blurred wallpaper shine through cleanly with glass bevels. */
   .window-shell.glass:not(.tab) .note-window {
-    background: var(--glass-sheen), color-mix(in srgb, var(--pin-bg) calc(var(--pin-opacity) * var(--glass-note, 64%)), transparent);
+    background: var(--glass-sheen), color-mix(in srgb, var(--pin-bg) calc(var(--pin-opacity) * var(--glass-note, 90%)), transparent);
     box-shadow: inset 0 1px 0 var(--glass-edge), inset 1px 0 0 var(--glass-rim), inset 0 0 0 .5px var(--glass-rim);
   }
   :global([data-note-shadow="light"]) .note-window { border-color: color-mix(in srgb, var(--pin-text) 22%, transparent); }
@@ -335,12 +345,12 @@
     cursor: grab; user-select: none; transition: opacity var(--motion-fast);
   }
   .dragbar::after {
-    content: ""; position: absolute; left: 10px; right: 10px; bottom: 0; height: 1.5px; pointer-events: none;
-    background: repeating-linear-gradient(90deg, var(--pin-border) 0 4px, transparent 4px 8px);
+    content: ""; position: absolute; left: 10px; right: 10px; bottom: 0; height: 1px; pointer-events: none;
+    background: var(--pin-border);
   }
   .note-fold {
     position: absolute; z-index: 60; right: 1px; bottom: 1px; display: grid; place-items: center;
-    pointer-events: none; opacity: .88;
+    pointer-events: none; opacity: .45;
   }
   .dragbar:active { cursor: grabbing; }
   .drag-grip { display: grid; place-items: center; flex: 0 0 12px; margin: 0 -4px 0 -8px; color: var(--pin-muted); opacity: 0; transition: opacity var(--motion-fast); cursor: grab; }
@@ -354,25 +364,29 @@
   .title-input:focus-visible { box-shadow: 0 1px 0 var(--pin-accent); }
   .header-actions { display: flex; align-items: center; gap: 2px; transition: opacity var(--motion-fast); }
 
+  @media (hover: hover) {
+    .window-shell:not(.transitioning, .ghost) .dragbar:not(:hover, :focus-within, :has([aria-expanded="true"])) .header-actions { opacity: .52; }
+  }
   .pin-button, .collapse-button, .mini-button, .dot-button {
     display: grid; place-items: center; flex: 0 0 auto; padding: 0; border: 0; border-radius: 50%;
     color: var(--pin-muted); background: transparent; cursor: pointer;
-    transition: color var(--motion-fast), background var(--motion-fast), transform 240ms var(--ease-spring);
+    transition: opacity var(--motion-fast), color var(--motion-fast), background var(--motion-fast), transform var(--motion-fast) var(--ease-out);
   }
   .pin-button, .collapse-button { width: 28px; height: 28px; }
   .mini-button, .dot-button { width: 22px; height: 22px; }
   .pin-button:hover, .collapse-button:hover, .mini-button:hover, .dot-button:hover { color: var(--pin-text); background: var(--pin-hover); }
-  .pin-button:active, .collapse-button:active, .mini-button:active { transform: scale(.91); }
+  .pin-button:active, .collapse-button:active, .mini-button:active { transform: scale(.96); }
   .pin-button:focus-visible, .collapse-button:focus-visible, .mini-button:focus-visible, .dot-button:focus-visible { outline: 2px solid var(--pin-accent); outline-offset: -2px; }
   .pin-button.on, .mini-button.on { color: var(--pin-accent); background: var(--pin-active); }
   .pin-button.on :global(svg), .mini-button.on :global(svg) { fill: currentColor; fill-opacity: .22; }
-  .color-dot { width: 12px; height: 12px; clip-path: var(--px-cut); background: var(--pin-dot); box-shadow: inset 0 0 0 1px var(--hairline); transition: transform var(--motion-fast); }
-  .dot-button:hover .color-dot { transform: scale(1.16); }
+  .color-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--pin-dot); box-shadow: inset 0 0 0 1px var(--hairline); transition: transform var(--motion-fast); }
+  .dot-button:hover .color-dot { transform: scale(1.08); }
 
-  .editor-frame { display: flex; flex-direction: column; min-height: 0; overflow: hidden; transition: opacity 120ms ease; --banner-inset: 10px; }
+  .editor-frame { display: flex; flex-direction: column; min-height: 0; overflow: hidden; transition: opacity var(--motion-fast) ease; --banner-inset: 10px; }
   .editor-frame > :global(*) { flex: 0 0 auto; }
   .editor-frame > :global(:last-child) { flex: 1 1 0; min-height: 0; height: auto; }
   .editor-frame > :global(.banner) { margin-top: 8px; margin-bottom: 2px; }
+  .saving { position: absolute; right: 12px; bottom: 8px; font-size: 11px; color: var(--pin-muted); pointer-events: none; }
   .status-toast {
     position: absolute; z-index: 80; right: 12px; bottom: 10px; max-width: calc(100% - 24px); padding: 5px 10px;
     border: 0; border-radius: var(--radius); color: var(--pin-text); background: var(--material);
@@ -385,7 +399,7 @@
   @keyframes pin-appear { from { opacity: 0; } }
   .collapsed .note-window { border-radius: 999px; grid-template-rows: 1fr; }
   .collapsed .dragbar, .collapsed .editor-frame { display: none; }
-  .capsule { position: absolute; inset: 0; display: flex; align-items: center; gap: 2px; padding: 0 5px 0 7px; border-radius: inherit; user-select: none; touch-action: none; cursor: grab; animation: pin-appear var(--motion-fast) ease-out; transition: background var(--motion-fast); }
+  .capsule { position: absolute; inset: 0; display: flex; align-items: center; gap: 2px; padding: 0 5px 0 7px; border-radius: inherit; user-select: none; touch-action: none; cursor: grab; transition: background var(--motion-fast); }
   .capsule:hover { background: var(--pin-hover); }
   .capsule:active { cursor: grabbing; }
   .capsule:focus-visible { outline: 2px solid var(--pin-accent); outline-offset: -3px; }
@@ -429,11 +443,13 @@
   .resize-NorthWest { top: 0; left: 0; cursor: nwse-resize; } .resize-SouthEast { bottom: 0; right: 0; cursor: nwse-resize; }
 
   /* ---- Morph: content keeps its expanded layout, anchored where the window folds to ---- */
-  .transitioning .editor-frame, .transitioning .header-actions { opacity: 0; }
-  .frozen .dragbar, .frozen .editor-frame { width: var(--freeze-w); justify-self: end; }
-  .frozen.dock-left .dragbar, .frozen.dock-left .editor-frame { justify-self: start; }
-  .frozen .editor-frame { height: calc(var(--freeze-h) - 40px); align-self: start; }
-  .transitioning .editor-frame { transition: opacity var(--motion-fast) ease-in; }
+  .frozen:not(.opening) .editor-frame { opacity: 0; }
+  .frozen:not(.opening) .header-actions { opacity: .3; }
+  .frozen .dragbar { padding-left: 7px; }
+  .frozen .drag-grip { display: none; }
+  .frozen .title-input { margin-left: 0; padding-left: 1px; }
+  .frozen .editor-frame { width: var(--freeze-w); height: calc(var(--freeze-h) - 40px); align-self: start; justify-self: end; transition: opacity var(--motion-fast) ease-in; }
+  .frozen.dock-left .editor-frame { justify-self: start; }
   .transitioning.opening .editor-frame, .transitioning.opening .header-actions { opacity: 1; transition: opacity var(--motion) var(--ease-out) 40ms; }
   @starting-style { .transitioning.opening .editor-frame, .transitioning.opening .header-actions { opacity: 0; } }
   @media (prefers-reduced-motion: reduce) { .note-window, .dragbar, .editor-frame, .header-actions, .pin-button, .collapse-button, .mini-button, .capsule, .edge-tab, .tab-accent, .tab-progress, .tab-due { transition: none; animation: none; } }

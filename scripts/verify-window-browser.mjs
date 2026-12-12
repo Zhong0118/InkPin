@@ -12,7 +12,7 @@ try{
  await p.evaluate(()=>window.__test.emit('locate-note-requested',{id:'a'}));
  await p.waitForSelector('.note-window.locating');
  if(!await p.evaluate(()=>!window.__test.notes.a.window.collapsed&&window.__test.size.height===1120))throw new Error('Locate did not expand');
- await p.click('[aria-label="便签菜单"]');await p.click('text="收纳到右侧"');
+ await p.click('[aria-label="便签菜单"]');await p.click('text="窗口"');await p.click('text="收纳到右侧"');
  await p.waitForFunction(()=>window.__test.notes.a.window.edge?.side==='right'&&window.__test.position.x===2520);
  console.log('PASS: drag → left dock, native geometry queue, locate expands/highlights, menu → right dock; free position',saved);
 }finally{await p.cdp('Page.removeScriptToEvaluateOnNewDocument',{identifier:added.identifier});}

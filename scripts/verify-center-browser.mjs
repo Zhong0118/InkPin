@@ -15,7 +15,7 @@ await p.waitForFunction(()=>Object.values(window.__test.notes).some(n=>n.title==
 await p.click('button[aria-label="更多操作"]');
 await p.click('text="移到回收站"');
 await p.waitForSelector('text=已在回收站');
-await p.click('text="撤销移除"');
+await p.click('text="撤销"');
 await p.waitForSelector('.milkdown .editor');
 await p.click('button.note-row >> nth=1');
 await p.waitForSelector('li[data-checked="false"]');
@@ -26,7 +26,7 @@ await p.focus('.milkdown .editor');
 await p.keyboard.press('Meta+z');
 await p.waitForSelector('li[data-checked="false"]');
 await p.click('button[aria-label="更多操作"]');
-await p.click('text="设置提醒"');
+await p.click('text="设置提醒…"');
 await p.click('text="30 分钟后"');
 await p.waitForSelector('.time');
 await p.waitForFunction(()=>!document.querySelector('.reminder'));
