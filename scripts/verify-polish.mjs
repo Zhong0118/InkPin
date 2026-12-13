@@ -13,7 +13,7 @@ page.on('pageerror', e => errors.push(e.message));
 const root = resolve('build');
 await page.route('**/*', route => {
   const { pathname } = new URL(route.request().url());
-  const file = resolve(root, ['/', '/center'].includes(pathname) ? 'index.html' : pathname.slice(1));
+  const file = resolve(root, ['/', '/center', '/quick'].includes(pathname) ? 'index.html' : pathname.slice(1));
   return file.startsWith(root + sep) ? route.fulfill({ path: file }) : route.abort();
 });
 const fixture = await readFile('tests/browser-fixture.txt', 'utf8');
@@ -160,8 +160,31 @@ try {
   await page.locator('.capsule').click();
   await page.waitForFunction(() => !document.querySelector('main.transitioning, main.collapsed'));
   assert.deepEqual(await source.evaluate(el => [el === document.activeElement, el.selectionStart, el.selectionEnd, el.selectionDirection]), [true, 3, 6, 'backward']);
+
+  await page.setViewportSize({ width: 560, height: 174 });
+  await page.goto('http://localhost/quick');
+  const input = page.getByLabel('快速速记输入');
+  await input.fill('未完成的速记');
+  await input.evaluate(el => el.setSelectionRange(1, 4));
+  const handle = await page.locator('.mark').boundingBox();
+  const drags = () => page.evaluate(() => window.__test.calls.filter(c => c.cmd === 'plugin:window|start_dragging').length);
+  // A drag must start on press, even over the nested SVG or on a quick retry.
+  for (const [x, clickCount, dx] of [[14, 1, -60], [2, 1, 60], [14, 2, 60], [2, 3, -60]]) {
+    const before = await drags();
+    await page.mouse.move(handle.x + x, handle.y + 14);
+    await page.mouse.down({ clickCount });
+    assert.equal(await drags(), before + 1, `drag from x=${x}, press ${clickCount}`);
+    await page.mouse.move(handle.x + x + dx, handle.y + 14);
+    await page.mouse.up({ clickCount });
+    assert.equal(await drags(), before + 1);
+  }
+  assert.deepEqual(await input.evaluate(el => [el.value, el === document.activeElement, el.selectionStart, el.selectionEnd]), ['未完成的速记', true, 1, 4]);
+  await page.locator('.mark').click({ button: 'right' });
+  await input.click();
+  await button('切换便签纸色').click();
+  assert.equal(await drags(), 4, 'only left presses on the handle should start dragging');
   assert.deepEqual(errors, []);
-  console.log('PASS: selection, draft safety, undo, task round-trip, quiet saves, compact menus and capsule keyboard');
+  console.log('PASS: selection, draft safety, undo, task round-trip, quiet saves, compact menus, capsule keyboard and quick capture dragging');
 } finally {
   await browser.close();
 }

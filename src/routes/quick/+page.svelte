@@ -77,6 +77,14 @@
     };
   });
 
+  // This fixed-size handle also accepts presses on the nib and rapid retries.
+  // Tauri's default drag region treats repeated presses as a maximize gesture.
+  function dragWindow(event: MouseEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    void getCurrentWindow().startDragging().catch(error => console.warn('速记窗口拖动失败', error));
+  }
+
   function cycleColor() {
     const idx = noteColors.findIndex(c => c.theme === theme);
     theme = noteColors[(idx + 1) % noteColors.length].theme;
@@ -167,7 +175,7 @@
 
 <main class="hud" class:glass class:flashed={savedFlash}>
   <div class="input-row">
-    <span class="mark" data-tauri-drag-region>
+    <span class="mark" role="presentation" title="拖动速记窗口" onmousedown={dragWindow}>
       {#if savedFlash}<Check size={17} />{:else}<PixelMark variant="nib" size={18} />{/if}
     </span>
     <textarea
