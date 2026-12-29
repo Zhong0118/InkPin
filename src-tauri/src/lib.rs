@@ -100,6 +100,169 @@ impl QuitState {
 
 struct QuitLock(Mutex<QuitState>);
 
+#[derive(Default)]
+struct MainWindowState {
+    ready: bool,
+    pending_reveal: bool,
+    #[cfg(target_os = "macos")]
+    dock_visible: bool,
+}
+
+impl MainWindowState {
+    fn request_reveal(&mut self) -> bool {
+        if self.ready {
+            return true;
+        }
+        self.pending_reveal = true;
+        false
+    }
+
+    fn mark_ready(&mut self) -> bool {
+        self.ready = true;
+        std::mem::take(&mut self.pending_reveal)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_dock_visible<E>(
+        &mut self,
+        show_in_dock: bool,
+        apply: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.dock_visible == show_in_dock {
+            return Ok(false);
+        }
+        apply(show_in_dock)?;
+        self.dock_visible = show_in_dock;
+        Ok(true)
+    }
+}
+
+struct MainWindowLock(Mutex<MainWindowState>);
+
+fn should_ignore_relaunch(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--hidden")
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_dock_policy(app: &AppHandle, show_in_dock: bool) -> tauri::Result<()> {
+    let policy = if show_in_dock {
+        tauri::ActivationPolicy::Regular
+    } else {
+        tauri::ActivationPolicy::Accessory
+    };
+    app.set_activation_policy(policy)
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_webview_surface(window: &tauri::WebviewWindow) {
+    let webview: &tauri::Webview = window.as_ref();
+    let _ = webview.show();
+    if let Ok(size) = window.inner_size() {
+        if size.width > 0 && size.height > 0 {
+            let _ = webview.set_size(size);
+        }
+    }
+}
+
+fn run_on_main_sync<T: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .map_err(|e| e.to_string())?;
+    rx.recv()
+        .map_err(|_| "Main thread dropped window task".to_string())?
+}
+
+fn resolve_target_window(
+    app: &AppHandle,
+    window: tauri::WebviewWindow,
+    label: Option<String>,
+) -> Option<tauri::WebviewWindow> {
+    match label.as_deref() {
+        Some(target) if target != window.label() => app.get_webview_window(target),
+        _ => Some(window),
+    }
+}
+
+fn reveal_window_on_main(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    focus: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let switched_dock = if window.label() == "main" {
+        let lock = app.state::<MainWindowLock>();
+        let mut state = lock
+            .0
+            .lock()
+            .map_err(|_| "Cannot lock main window state".to_string())?;
+        state
+            .set_dock_visible(true, |show| apply_macos_dock_policy(app, show))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+
+    let _ = window.unminimize();
+    if let Err(err) = window.show() {
+        #[cfg(target_os = "macos")]
+        if switched_dock && !window.is_visible().unwrap_or(false) {
+            let lock = app.state::<MainWindowLock>();
+            if let Ok(mut state) = lock.0.lock() {
+                let _ = state.set_dock_visible(false, |show| apply_macos_dock_policy(app, show));
+            };
+        }
+        return Err(err.to_string());
+    }
+    #[cfg(target_os = "windows")]
+    sync_windows_webview_surface(window);
+    if focus {
+        let _ = window.set_focus();
+    }
+    Ok(())
+}
+
+fn hide_window_on_main(app: &AppHandle, window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if window.label() == "main" {
+        let should_show_dock = window.is_visible().unwrap_or(false);
+        let lock = app.state::<MainWindowLock>();
+        let mut state = lock
+            .0
+            .lock()
+            .map_err(|_| "Cannot lock main window state".to_string())?;
+        let _ = state.set_dock_visible(should_show_dock, |show| apply_macos_dock_policy(app, show));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+    Ok(())
+}
+
+fn show_main_window(app: &AppHandle) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let should_show = app_handle
+            .state::<MainWindowLock>()
+            .0
+            .lock()
+            .map(|mut state| state.request_reveal())
+            .unwrap_or(true);
+        if !should_show {
+            return;
+        }
+        if let Some(window) = app_handle.get_webview_window("main") {
+            let _ = reveal_window_on_main(&app_handle, &window, true);
+        }
+    });
+}
+
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     // Debug-only isolated acceptance runs never touch the user's real library.
     #[cfg(debug_assertions)]
@@ -400,12 +563,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                 return;
             }
             match id {
-                "center" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                }
+                "center" => show_main_window(app),
                 "quick_capture" => {
                     let _ = app.emit("quick-capture-requested", ());
                 }
@@ -866,6 +1024,58 @@ fn startup_hidden() -> bool {
 }
 
 #[tauri::command]
+fn main_window_ready(app: AppHandle) -> Result<bool, String> {
+    let app_handle = app.clone();
+    run_on_main_sync(&app, move || {
+        let state = app_handle.state::<MainWindowLock>();
+        let mut main = state
+            .0
+            .lock()
+            .map_err(|_| "Cannot lock main window state".to_string())?;
+        Ok(main.mark_ready())
+    })
+}
+
+#[tauri::command]
+fn show_center_window(app: AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
+fn show_native_window(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    label: Option<String>,
+    focus: Option<bool>,
+) -> Result<bool, String> {
+    let app_handle = app.clone();
+    let focus = focus.unwrap_or(false);
+    run_on_main_sync(&app, move || {
+        let Some(target) = resolve_target_window(&app_handle, window, label.clone()) else {
+            return Err(format!("Window `{}` not found", label.unwrap_or_default()));
+        };
+        reveal_window_on_main(&app_handle, &target, focus)?;
+        Ok(true)
+    })
+}
+
+#[tauri::command]
+fn hide_native_window(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    label: Option<String>,
+) -> Result<bool, String> {
+    let app_handle = app.clone();
+    run_on_main_sync(&app, move || {
+        let Some(target) = resolve_target_window(&app_handle, window, label) else {
+            return Ok(true);
+        };
+        hide_window_on_main(&app_handle, &target)?;
+        Ok(true)
+    })
+}
+
+#[tauri::command]
 fn pointer_pressed() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -1111,15 +1321,15 @@ pub fn run() {
         })
         .expect("cannot start the note storage thread");
 
-    tauri::Builder::default()
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut app = tauri::Builder::default()
         // Must be registered first: a second launch hands over to the running app
         // instead of opening another writer for the same notes.json and MCP port.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if should_ignore_relaunch(&args) {
+                return;
             }
+            show_main_window(app);
         }))
         .manage(NotesFileLock(Mutex::new(())))
         .manage(notes::Drafts::default())
@@ -1128,6 +1338,7 @@ pub fn run() {
         .manage(ShownDesktopNotes(Mutex::new(HashSet::new())))
         .manage(GhostWindows(Mutex::new(HashSet::new())))
         .manage(QuitLock(Mutex::new(QuitState::default())))
+        .manage(MainWindowLock(Mutex::new(MainWindowState::default())))
         .plugin(autostart.build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -1260,6 +1471,10 @@ pub fn run() {
             quit_save_complete,
             pending_quit,
             startup_hidden,
+            main_window_ready,
+            show_center_window,
+            show_native_window,
+            hide_native_window,
             pointer_pressed,
             pointer_state,
             animate_note_window,
@@ -1270,8 +1485,19 @@ pub fn run() {
             handle(invoke)
         })
         .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app, event| {
+        .expect("error while building tauri application");
+
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+    app.run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = event {
+                if !app.state::<QuitLock>().0.lock().unwrap().updating {
+                    show_main_window(app);
+                }
+                return;
+            }
             if let RunEvent::ExitRequested { api, .. } = event {
                 let state = app.state::<QuitLock>();
                 let quit = state.0.lock().expect("quit state poisoned");
@@ -1441,5 +1667,76 @@ mod tests {
         assert!(validate_markdown_export_path(std::path::Path::new("note.txt")).is_ok());
         assert!(validate_markdown_export_path(std::path::Path::new("note.html")).is_err());
         assert!(validate_markdown_export_path(std::path::Path::new("note")).is_err());
+    }
+
+    #[test]
+    fn main_window_reveal_waits_until_frontend_is_ready() {
+        let mut state = MainWindowState::default();
+        assert!(!state.request_reveal());
+        assert!(state.mark_ready());
+        assert!(!state.mark_ready());
+        assert!(state.request_reveal());
+    }
+
+    #[test]
+    fn hidden_relaunch_args_do_not_reveal_main_window() {
+        assert!(should_ignore_relaunch(&[
+            "PinNote.exe".into(),
+            "--hidden".into()
+        ]));
+        assert!(!should_ignore_relaunch(&["PinNote.exe".into()]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dock_policy_cache_only_updates_when_apply_succeeds() {
+        let mut state = MainWindowState::default();
+        let mut applied = Vec::new();
+        assert_eq!(
+            state.set_dock_visible(false, |show| {
+                applied.push(show);
+                Ok::<(), &str>(())
+            }),
+            Ok(false)
+        );
+        assert!(applied.is_empty());
+
+        assert_eq!(
+            state.set_dock_visible(true, |show| {
+                applied.push(show);
+                Err("policy failed")
+            }),
+            Err("policy failed")
+        );
+        assert_eq!(applied, vec![true]);
+        assert!(!state.dock_visible);
+
+        assert_eq!(
+            state.set_dock_visible(true, |show| {
+                applied.push(show);
+                Ok::<(), &str>(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(applied, vec![true, true]);
+        assert!(state.dock_visible);
+
+        assert_eq!(
+            state.set_dock_visible(false, |show| {
+                applied.push(show);
+                Err("hide failed")
+            }),
+            Err("hide failed")
+        );
+        assert!(state.dock_visible);
+
+        assert_eq!(
+            state.set_dock_visible(false, |show| {
+                applied.push(show);
+                Ok::<(), &str>(())
+            }),
+            Ok(true)
+        );
+        assert!(!state.dock_visible);
     }
 }

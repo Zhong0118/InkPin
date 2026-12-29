@@ -57,7 +57,7 @@
     type SaveScope,
   } from "$lib/notesStore";
   import { dockEvents, arrangeEvents, listenWindowCommand, type DockRequest, type ArrangeRequest } from "$lib/windowCommand";
-  import { requestWindowVisibility, listenWindowVisibility, setDesktopVisibility, shownDesktopNotes } from "$lib/windowVisibility";
+  import { hideNativeWindow, requestWindowVisibility, listenWindowVisibility, setDesktopVisibility, showNativeWindow, shownDesktopNotes } from "$lib/windowVisibility";
   import { noteWindowLabel, findNoteWindow, openNoteWindow } from "$lib/noteWindows";
 
   import { CAPSULE, EDITOR_MIN, NOTE_MIN, displayFor, fitBounds, normalizeBounds, normalizeDisplays, switchBounds, rememberBounds, restoreBounds, type Bounds, type Display } from "$lib/windowGeometry";
@@ -182,7 +182,7 @@
     });
     void initialization.catch(async (error) => {
       status = `加载失败，原数据已保留：${String(error)}`;
-      await win.show();
+      await showNativeWindow(win);
       revealed = true;
     });
 
@@ -304,7 +304,7 @@
         await modeChange;
         if(note.window.collapsed)await changeWindowMode();
         else resumeEditor();
-        await getCurrentWindow().show();await getCurrentWindow().setFocus();
+        await showNativeWindow(getCurrentWindow(), true);
         locating=true;clearTimeout(locateTimer);locateTimer=setTimeout(()=>locating=false,2200);
       }catch(error){status=`定位失败：${error}`;}
     });
@@ -509,7 +509,7 @@
     if (note.window.collapsed && note.window.edge) {
       await layoutEdges(false);
     } else {
-      await getCurrentWindow().show();
+      await showNativeWindow(getCurrentWindow());
       revealed = true;
     }
   }
@@ -817,7 +817,7 @@
       }
       // Finish any older slot animation before hiding. A later peer reflow must leave us hidden.
       await edgeLayoutWork;
-      await getCurrentWindow().hide();
+      await hideNativeWindow(getCurrentWindow());
       wantsVisible = false;
       await setDesktopVisibility(false);
       if (position) sendBookmark(note.id, 'center', position);
@@ -1284,7 +1284,7 @@
             const changed = Math.abs(current.x - b.x) > 1 || Math.abs(current.y - b.y) > 1 || Math.abs(current.width - b.width) > 1 || Math.abs(current.height - b.height) > 1;
             if (changed && eligible()) await setWindowBounds(b, true, animate && visible && !reducedMotion(), "inOut", 200);
           }
-          if (!visible && eligible()) await win.show();
+          if (!visible && eligible()) await showNativeWindow(win);
           revealed = true;
         }
       } while (relayout && eligible());

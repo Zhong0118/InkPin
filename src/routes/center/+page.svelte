@@ -11,7 +11,7 @@
   import { fitBounds } from '$lib/windowGeometry';
   import * as desktopCommands from '$lib/desktopNoteCommands';
   import { validWindow } from '$lib/centerLayout';
-  import { CenterForm } from '$lib/centerForm.svelte';
+  import { CenterForm, createCenterStartupGate, createDesktopRestoreQueue } from '$lib/centerForm.svelte';
   import MilkdownEditor from '../../components/MilkdownEditor.svelte';
   import SourceEditor from '../../components/SourceEditor.svelte';
   import TemplateDialog from '../../components/TemplateDialog.svelte';
@@ -19,8 +19,8 @@
   import DraftBanner from '../../components/DraftBanner.svelte';
   import { openNoteWindow, findNoteWindow } from '$lib/noteWindows';
   import { openQuickCapture } from '$lib/quickWindow';
-  import { requestWindowVisibility, shownDesktopNotes } from '$lib/windowVisibility';
-  import { loadSettings, saveSettings, isMacPlatform, shortcutLabel } from '$lib/settings';
+  import { hideNativeWindow, requestWindowVisibility, showNativeWindow, shownDesktopNotes } from '$lib/windowVisibility';
+  import { loadSettings, saveSettings, isMacPlatform, isNativeApp, shortcutLabel } from '$lib/settings';
   import { registerGlobalShortcuts, unregisterGlobalShortcuts } from '$lib/shortcuts';
   import CenterSettings from '../../components/CenterSettings.svelte';
   import { onAppearance, applyAppearance, applyWindowGlass, effectiveGlass } from '$lib/theme';
@@ -278,8 +278,7 @@
     await saveNoteNow(note);
     await select(note.id);
     if (filter === 'archived' || filter === 'trash') filter = 'active';
-    await getCurrentWindow().show();
-    await getCurrentWindow().setFocus();
+    await showNativeWindow(getCurrentWindow(), true);
   }
   function applyTemplate(template: NoteTemplate) {
     if (!draft || !editable) return;
@@ -667,8 +666,7 @@
     if (form.mode !== 'window') await form.expand();
     await select(note.id);
     if (filter === 'archived' || filter === 'trash') filter = 'active';
-    await getCurrentWindow().show();
-    await getCurrentWindow().setFocus();
+    await showNativeWindow(getCurrentWindow(), true);
     status = '已从剪贴板新建便签';
   }
   async function dockAllDesktopNotes() { status = await desktopCommands.dockAllDesktopNotes(); }
@@ -682,8 +680,7 @@
     }
     if (form.mode !== 'window') await form.expand();
     await select(id);
-    await getCurrentWindow().show();
-    await getCurrentWindow().setFocus();
+    await showNativeWindow(getCurrentWindow(), true);
   }
   async function undoLast() {
     if (!undo) return;
@@ -720,7 +717,7 @@
     ctxMenu = null;
     await persist().catch(() => undefined);
     if (form.mode !== 'window') await form.expand();
-    else { await getCurrentWindow().show(); await getCurrentWindow().setFocus(); }
+    else await showNativeWindow(getCurrentWindow(), true);
     settingsOpen = true;
   }
   async function exportCurrent() {
@@ -798,7 +795,7 @@
     else if (key === 'w') {
       e.preventDefault();
       if (selected) void run(() => closeTab(selected));
-      else void run(async () => { await persist(); await getCurrentWindow().hide(); });
+      else void run(async () => { await persist(); await hideNativeWindow(getCurrentWindow()); });
     } else if (key === 's') { e.preventDefault(); if (draft) void exportCurrent(); }
     else if (key === 't') { e.preventDefault(); void form.setPinned(!form.pinned); }
     else if (key === '/') { e.preventDefault(); toggleSource(); }
@@ -938,34 +935,79 @@
   });
 
   onMount(() => {
+    let hidden: boolean | undefined = isNativeApp() ? undefined : false;
+    let readyReported = false;
+    let unmounted = false;
+    let shuttingDown = false;
+    const readStartupHidden = async () => {
+      if (hidden !== undefined) return hidden;
+      try {
+        hidden = Boolean(await invoke<boolean>('startup_hidden'));
+      } catch {
+        // Leave unknown until a retry succeeds; never assume visible startup on native IPC error.
+      }
+      return hidden;
+    };
+    const invokeMainWindowReady = async () => {
+      if (readyReported) return false;
+      if (!isNativeApp()) {
+        readyReported = true;
+        return false;
+      }
+      const pending = Boolean(await invoke<boolean>('main_window_ready'));
+      readyReported = true;
+      return pending;
+    };
+    const waitForPaint = async () => {
+      // Do not wait on requestAnimationFrame while hidden: WKWebView and WebView2 pause rAF until shown.
+      await settled();
+    };
+    const shouldStopRestore = () => unmounted || shuttingDown || document.body.inert;
+    const startupGate = createCenterStartupGate({
+      isHidden: () => hidden,
+      form,
+      showWindow: () => showNativeWindow(getCurrentWindow(), true),
+      markReady: invokeMainWindowReady,
+      shouldStop: shouldStopRestore,
+    });
+    const desktopRestore = createDesktopRestoreQueue({
+      isHidden: () => hidden,
+      getNotes: () => notes,
+      openNote: note => openNoteWindow(note, { focus: false, timeoutMs: 15000 }),
+      hasPendingQuit: async () => isNativeApp() && await invoke<number | null>('pending_quit').catch(() => null) != null,
+      shouldStop: shouldStopRestore,
+      onError: error => { status = `部分桌面便签未能打开：${errorText(error)}`; },
+    });
     const setup = (async () => {
+      await readStartupHidden();
       await refresh();
       appSettings = await loadSettings(); trashDays = appSettings.trashDays; privacyMode = appSettings.behavior.hideFromCapture; showTabs = appSettings.behavior.showTabs;
       void invoke('set_capture_protection', { enabled: appSettings.behavior.hideFromCapture }).catch(() => undefined);
       void invoke<string[]>('list_ghost_notes').then(ids => { ghostIds = new Set(ids); }).catch(() => undefined);
       const registered = await registerGlobalShortcuts(appSettings.shortcuts, { toggleWindow: toggleDesktop, newNote: () => void run(() => create()), quickCapture: () => void openQuickCapture() });
       shortcutStatus = registered.ok || registered.cancelled ? '' : `全局快捷键注册失败：${registered.message}`;
-      const hidden = await invoke<boolean>('startup_hidden');
       const session = restoreSession();
       const all = await form.displays();
       if (validWindow(session.window, all)) await form.applyOuter(fitBounds(session.window, all));
       if (form.pinned) await getCurrentWindow().setAlwaysOnTop(true);
-      const collapsed = form.mode; form.mode = 'window';
-      if (!hidden) {
-        if (collapsed === 'handle') await form.collapse(form.dock.side, undefined, form.normal);
-        else if (collapsed === 'bar') await form.collapseToBar();
-        else await getCurrentWindow().show();
-      }
-      for (const note of notes.filter(n => n.lifecycle === 'active' && n.placement === 'desktop')) {
-        if (!(await invoke<boolean>('startup_hidden'))) await openNoteWindow(note);
-      }
-      status = '';
+      const collapsed = form.mode;
+      await waitForPaint();
+      await readStartupHidden();
+      await startupGate.restore(collapsed);
+      if (status === '正在加载…') status = '';
+      // Restore desktop notes outside `setup` so quit/update saves never block on other windows.
+      void desktopRestore.start();
       const { perfConfig } = await import('$lib/perf');
       const perf = await perfConfig();
       if (perf.scenario) void import('$lib/perfScenario').then(m => m.runScenario({ select: id => run(() => select(id)) }));
       if (perf.check) void import('$lib/perfScenario').then(m => m.runWindowCheck(form));
       if (perf.tour) void import('$lib/perfScenario').then(m => m.runTour({ openSettings, closeSettings: () => (settingsOpen = false), form, select: id => run(() => select(id)), reminder: open => (reminderOpen = open) }));
-    })().catch(e => { status = String(e); void getCurrentWindow().show(); });
+    })().catch(async e => {
+      status = String(e);
+      await readStartupHidden();
+      await waitForPaint();
+      await startupGate.recoverAfterError().catch(() => undefined);
+    });
     const changes = listen<WireNoteChange>('notes-changed', async (event) => {
       const payload = await receiveNoteChange(event.payload);
       if (!payload) return;
@@ -1077,20 +1119,35 @@
     const stopAppearance = onAppearance((a, isDark) => {
       dark = isDark;
       glassLevel = effectiveGlass(a);
-      void getCurrentWindow().setShadow(a.centerShadow === 'standard').catch(() => undefined);
+      // Windows decorated `main` always uses the DWM frame shadow; setShadow only toggles tao's
+      // undecorated shadow flag and triggers needless SWP_FRAMECHANGED churn.
+      if (mac) void getCurrentWindow().setShadow(a.centerShadow === 'standard').catch(() => undefined);
     });
-    const close = getCurrentWindow().onCloseRequested(e => { e.preventDefault(); void run(async () => { await persist(); await getCurrentWindow().hide(); }); });
+    const close = getCurrentWindow().onCloseRequested(e => { e.preventDefault(); void run(async () => { await persist(); await hideNativeWindow(getCurrentWindow()); }); });
+    const resumeAfterQuitAbort = () => {
+      shuttingDown = false;
+      document.body.inert = false;
+      void setup
+        .catch(() => undefined)
+        .then(async () => {
+          await startupGate.resume();
+          await desktopRestore.resume();
+        })
+        .catch(() => undefined);
+    };
     async function saveForQuit(attempt: number) {
       if (!quitGuard.begin(attempt)) return;
+      shuttingDown = true;
       document.body.inert = true;
       try { await setup; await persist(); await invoke('quit_save_complete', { success: true, attempt }); }
-      catch (error) { if (quitGuard.isCurrent(attempt)) document.body.inert = false; status = errorText(error); await invoke('quit_save_complete', { success: false, attempt }); }
+      catch (error) { if (quitGuard.isCurrent(attempt)) resumeAfterQuitAbort(); status = errorText(error); await invoke('quit_save_complete', { success: false, attempt }); }
     }
     const quit = listen<number>('save-before-quit', e => void saveForQuit(e.payload));
     void quit.then(async () => { const attempt = await invoke<number | null>('pending_quit'); if (attempt != null) void saveForQuit(attempt); });
-    const cancelled = listen<number>('quit-save-cancelled', e => { if (quitGuard.cancel(e.payload)) document.body.inert = false; });
-    const failed = listen<number>('quit-save-failed', e => { if (quitGuard.cancel(e.payload)) document.body.inert = false; });
+    const cancelled = listen<number>('quit-save-cancelled', e => { if (quitGuard.cancel(e.payload)) resumeAfterQuitAbort(); });
+    const failed = listen<number>('quit-save-failed', e => { if (quitGuard.cancel(e.payload)) resumeAfterQuitAbort(); });
     return () => {
+      unmounted = true;
       desktopVisibility.then(fn => fn());
       [changes, newNote, clipboardNote, dockAll, arrangeAll, privacyToggle, quickCaptureEvent, ghostChanged, trayOpen, toggle, settings, settingsChanged, close, quit, cancelled, failed, reminder, reminderError, agentOpen, release, dockHello, dockAction, focus, moved, resized, dragDrop].forEach(p => p.then(f => f()));
       void unregisterGlobalShortcuts(); clearTimeout(handoffTimer); clearInterval(displayTimer); clearInterval(clockTimer);

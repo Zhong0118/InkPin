@@ -3,6 +3,7 @@ import { emitTo } from '@tauri-apps/api/event';
 import { availableMonitors, LogicalPosition, PhysicalPosition } from '@tauri-apps/api/window';
 import { isMacPlatform } from './settings';
 import { normalizeDisplays } from './windowGeometry';
+import { showNativeWindow } from './windowVisibility';
 
 export const QUICK_LABEL = 'quick-capture';
 export const QUICK_SIZE = { width: 560, height: 174 };
@@ -52,6 +53,5 @@ export async function openQuickCapture() {
     await win.setPosition(isMacPlatform() ? new LogicalPosition(x, y) : new PhysicalPosition(x, y));
   }
   await emitTo(QUICK_LABEL, 'quick-open');
-  await win.show();
-  await win.setFocus();
+  await showNativeWindow(win, true);
 }

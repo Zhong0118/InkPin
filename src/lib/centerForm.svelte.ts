@@ -2,14 +2,14 @@
 // handle (or a free strip). The hidden window always keeps
 // its normal frame, so any outside show (tray, relaunch, shortcut) restores it as is.
 import { invoke } from '@tauri-apps/api/core';
-import { emitTo } from '@tauri-apps/api/event';
+import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, availableMonitors, LogicalPosition, LogicalSize, PhysicalPosition } from '@tauri-apps/api/window';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { animateWindow, canAnimateWindow } from './nativeMotion';
 import { isMacPlatform } from './settings';
 import { displayFor, normalizeBounds, normalizeDisplays, type Bounds, type Display } from './windowGeometry';
 import { edgeLayout } from './edgeQueue';
-import { shownDesktopNotes } from './windowVisibility';
+import { hideNativeWindow, showNativeWindow, shownDesktopNotes, waitForWindowCreated } from './windowVisibility';
 import type { PinNote } from './notesStore';
 import { CENTER_WINDOW_MIN, barBounds, detachedBounds, dockAt, dockDisplay, handleBounds, isResize, migrateSession, nearestSide,
   restoreFrame, snapSide, validWindow, LIST_WIDTH, type CenterDock, type CenterMode, type CenterSide, type Range } from './centerLayout';
@@ -92,9 +92,14 @@ export class CenterForm {
     const win = getCurrentWindow();
     if (mac) { await animateWindow({ bounds, duration: 0 }); return; }
     const { chrome } = await this.readOuter();
+    const chromeW = Math.max(0, chrome.width);
+    const chromeH = Math.max(0, chrome.height);
     const position = new PhysicalPosition(bounds.x, bounds.y);
     await win.setPosition(position);
-    await win.setSize(new LogicalSize(bounds.width - chrome.width, bounds.height - chrome.height));
+    await win.setSize(new LogicalSize(
+      Math.max(CENTER_WINDOW_MIN.width, bounds.width - chromeW),
+      Math.max(CENTER_WINDOW_MIN.height, bounds.height - chromeH),
+    ));
     await win.setPosition(position);
   }
   async #animate(options: Parameters<typeof animateWindow>[0]) {
@@ -126,16 +131,16 @@ export class CenterForm {
     morph({ size, scale: start.width / to.width, ms: 0, curve: CSS_CURVE.out });
     try {
       await this.#animate({ bounds: start, alpha: 0, duration: 0 });
-      await win.show();
+      await showNativeWindow(win);
       morph({ size, scale: 1, ms, curve: CSS_CURVE.out });
       await this.#animate({ bounds: to, alpha: 1, duration: ms, curve: 'out' });
     } finally { morph(null); }
   }
   async #showFaded(to: Bounds, from: Bounds = to, ms = 240) {
     const win = getCurrentWindow();
-    if (!canAnimateWindow()) { await this.applyOuter(to); await win.show(); return; }
+    if (!canAnimateWindow()) { await this.applyOuter(to); await showNativeWindow(win); return; }
     await this.#animate({ bounds: from, alpha: 0, duration: 0 });
-    await win.show();
+    await showNativeWindow(win);
     await this.#animate({ bounds: to, alpha: 1, duration: ms, curve: 'out' });
   }
   /**
@@ -152,11 +157,11 @@ export class CenterForm {
       try {
         morph({ size, scale: end.width / from.width, ms, curve: CSS_CURVE.inOut });
         await this.#animate({ bounds: end, alpha: 0, duration: ms, curve: 'inOut' });
-        await win.hide();
+        await hideNativeWindow(win);
       } finally { morph(null); }
     } else {
       if (canAnimateWindow()) await this.#animate({ bounds: this.#nudge(from, toward), alpha: 0, duration: 170, curve: 'in' });
-      await win.hide();
+      await hideNativeWindow(win);
     }
     if (mac) await this.#animate({ alpha: 1, duration: 0 });
     await this.applyOuter(restore);
@@ -181,19 +186,36 @@ export class CenterForm {
   }
   async #showDock(kind: 'bar' | 'handle', bounds: Bounds) {
     let dock = await WebviewWindow.getByLabel('center-dock');
-    if (!dock) {
-      dock = new WebviewWindow('center-dock', { url: '/dock', title: 'InkPin', width: bounds.width, height: bounds.height, decorations: false,
-        transparent: true, backgroundColor: '#00000000', shadow: false, resizable: false, alwaysOnTop: this.pinned, skipTaskbar: true,
-        visible: false, focus: false, visibleOnAllWorkspaces: mac });
-      await new Promise<void>((resolve, reject) => { dock!.once('tauri://created', () => resolve()); dock!.once('tauri://error', e => reject(e.payload)); });
+    let ready: Promise<void> | undefined;
+    let cleanupReady: (() => void) | undefined;
+    try {
+      if (!dock) {
+        let resolveReady!: () => void;
+        let settledReady = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const done = () => { if (!settledReady) { settledReady = true; resolveReady(); } };
+        ready = new Promise<void>(resolve => { resolveReady = resolve; });
+        const unlisten = await listen('center-dock-hello', done).catch(() => undefined);
+        cleanupReady = () => { if (timer !== undefined) clearTimeout(timer); unlisten?.(); done(); };
+        dock = new WebviewWindow('center-dock', { url: '/dock', title: 'InkPin', width: bounds.width, height: bounds.height, decorations: false,
+          transparent: true, backgroundColor: '#00000000', shadow: false, resizable: false, alwaysOnTop: this.pinned, skipTaskbar: true,
+          visible: false, focus: false, visibleOnAllWorkspaces: mac });
+        await waitForWindowCreated(dock, 5000);
+        // Start the handshake fallback timer only after native creation succeeds,
+        // while keeping the listener registered beforehand so an early hello is never missed.
+        if (!settledReady) timer = setTimeout(done, 2000);
+      }
+      this.#dockKind = kind;
+      // The proxy follows the center's own pin: it never floats above other apps on its own.
+      await dock.setAlwaysOnTop(this.pinned);
+      await dock.setSize(new LogicalSize(bounds.width, bounds.height));
+      await dock.setPosition(mac ? new LogicalPosition(bounds.x, bounds.y) : new PhysicalPosition(bounds.x, bounds.y));
+      if (ready) await ready;
+      await this.syncDock();
+      await showNativeWindow(dock);
+    } finally {
+      cleanupReady?.();
     }
-    this.#dockKind = kind;
-    // The proxy follows the center's own pin: it never floats above other apps on its own.
-    await dock.setAlwaysOnTop(this.pinned);
-    await dock.setSize(new LogicalSize(bounds.width, bounds.height));
-    await dock.setPosition(mac ? new LogicalPosition(bounds.x, bounds.y) : new PhysicalPosition(bounds.x, bounds.y));
-    await this.syncDock();
-    await dock.show();
   }
   /** Where the handle or strip is now (it may have been dragged since). */
   async #dockFrame(): Promise<Bounds | undefined> {
@@ -234,7 +256,7 @@ export class CenterForm {
         catch (error) {
           this.host.status(`窗口切换失败：${error}`);
           if (mac) await animateWindow({ alpha: 1, duration: 0 }).catch(() => {});
-          await getCurrentWindow().show().catch(() => {}); await this.#hideDock().catch(() => {});
+          await showNativeWindow(getCurrentWindow()).catch(() => {}); await this.#hideDock().catch(() => {});
           this.mode = 'window';
         }
       }
@@ -296,7 +318,7 @@ export class CenterForm {
   /** Restore the remembered normal frame from the handle or strip. */
   expand() {
     return this.#run(async () => {
-      if (this.mode === 'window') { await getCurrentWindow().show(); await getCurrentWindow().setFocus(); return; }
+      if (this.mode === 'window') { await showNativeWindow(getCurrentWindow(), true); return; }
       const from = this.mode;
       const displays = await this.displays();
       // The remembered frame, or (if it was lost) the hidden one, always on an available display.
@@ -348,7 +370,7 @@ export class CenterForm {
         const size = this.normal ?? (await this.readOuter()).bounds;
         const target = detachedBounds({ width: size.width, height: size.height }, pointer, this.dock.side, displays);
         await this.#animate({ bounds: target, alpha: 0, duration: 0 });
-        await getCurrentWindow().show();
+        await showNativeWindow(getCurrentWindow());
         await this.#animate({ alpha: 1, duration: 120, curve: 'out' });
         this.mode = 'window';
       })().catch(error => { this.host.status(`展开失败：${error}`); });
@@ -448,4 +470,224 @@ export class CenterForm {
     if (side && this.mode === 'window') await this.collapse(side, pointer, start);
     else void this.#remember();
   }
+}
+
+const DEFAULT_READY_ATTEMPTS = 5;
+const DEFAULT_READY_RETRY_MS = 150;
+
+/**
+ * Report startup readiness to the native reveal gate with bounded linear backoff so a transient
+ * startup IPC failure never strands tray/relaunch/Reopen requests behind a closed gate.
+ */
+export async function reportMainWindowReady(
+  invokeReady: () => Promise<boolean>,
+  options: {
+    attempts?: number;
+    delayMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    shouldStop?: () => boolean;
+  } = {},
+): Promise<{ reported: boolean; pendingReveal: boolean }> {
+  const attempts = Math.max(1, options.attempts ?? DEFAULT_READY_ATTEMPTS);
+  const delayMs = Math.max(0, options.delayMs ?? DEFAULT_READY_RETRY_MS);
+  const sleep = options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (options.shouldStop?.()) return { reported: false, pendingReveal: false };
+    try {
+      const pendingReveal = Boolean(await invokeReady());
+      return { reported: true, pendingReveal };
+    } catch {
+      if (attempt + 1 >= attempts || options.shouldStop?.()) break;
+      await sleep(delayMs * (attempt + 1));
+    }
+  }
+  return { reported: false, pendingReveal: false };
+}
+
+export type CenterStartupGateOptions = {
+  isHidden: () => boolean | undefined;
+  form: Pick<CenterForm, 'mode' | 'dock' | 'normal' | 'collapse' | 'collapseToBar' | 'expand'>;
+  showWindow: () => Promise<void>;
+  markReady: () => Promise<boolean>;
+  readyAttempts?: number;
+  readyRetryMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  shouldStop?: () => boolean;
+};
+
+/**
+ * Coordinates Center startup restoration with the native reveal gate so:
+ * - initial form restoration settles before `main_window_ready` opens the gate;
+ * - transient `main_window_ready` IPC errors retry with bounded backoff;
+ * - if a quit/update save interrupts readiness reporting or defers a pending reveal and is
+ *   later cancelled or fails, `resume()` finishes opening the gate and honors the reveal.
+ */
+export function createCenterStartupGate(options: CenterStartupGateOptions) {
+  let restored = false;
+  let dockRestored = false;
+  let reported = false;
+  let deferredReveal = false;
+  let inFlight: Promise<{ reported: boolean; pendingReveal: boolean }> | null = null;
+
+  const revealIfAllowed = async () => {
+    if (!deferredReveal || options.shouldStop?.()) return false;
+    deferredReveal = false;
+    if (options.isHidden() !== false || !dockRestored || options.form.mode === 'window') {
+      options.form.mode = 'window';
+      await options.showWindow();
+    } else {
+      await options.form.expand();
+    }
+    return true;
+  };
+
+  const reportAndReveal = async (): Promise<{ reported: boolean; pendingReveal: boolean }> => {
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      if (options.shouldStop?.()) return { reported, pendingReveal: deferredReveal };
+      let pendingReveal = deferredReveal;
+      if (!reported) {
+        const result = await reportMainWindowReady(options.markReady, {
+          attempts: options.readyAttempts,
+          delayMs: options.readyRetryMs,
+          sleep: options.sleep,
+          shouldStop: options.shouldStop,
+        });
+        reported = result.reported;
+        if (result.pendingReveal) {
+          deferredReveal = true;
+          pendingReveal = true;
+        }
+      }
+      await revealIfAllowed();
+      return { reported, pendingReveal };
+    })().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+
+  return {
+    async restore(collapsed: CenterMode) {
+      if (options.isHidden() === false) {
+        options.form.mode = 'window';
+        if (collapsed === 'handle') await options.form.collapse(options.form.dock.side, undefined, options.form.normal);
+        else if (collapsed === 'bar') await options.form.collapseToBar();
+        else await options.showWindow();
+        dockRestored = true;
+      }
+      restored = true;
+      return reportAndReveal();
+    },
+    async recoverAfterError() {
+      restored = true;
+      if (options.isHidden() === false) deferredReveal = true;
+      return reportAndReveal();
+    },
+    async resume() {
+      if (inFlight) await inFlight.catch(() => undefined);
+      if (!restored || (reported && !deferredReveal) || options.shouldStop?.()) {
+        return { reported, pendingReveal: deferredReveal };
+      }
+      return reportAndReveal();
+    },
+    get reported() { return reported; },
+  };
+}
+
+/**
+ * Drains the initial desktop note restoration queue once per visible startup.
+ * If quit/update interrupts before all initial notes are restored, `resume()` finishes only
+ * the remaining un-attempted notes once shutdown is cancelled or fails, and never re-runs
+ * after startup restoration completes.
+ */
+export function createDesktopRestoreQueue<T extends { id: string; lifecycle: string; placement: string }>(options: {
+  isHidden: () => boolean | undefined;
+  getNotes: () => T[];
+  openNote: (note: T) => Promise<void>;
+  hasPendingQuit?: () => Promise<boolean>;
+  shouldStop?: () => boolean;
+  onError?: (error: unknown) => void;
+}) {
+  let initialized = false;
+  let finished = false;
+  let remainingIds: string[] = [];
+  let inFlight: Promise<void> | null = null;
+
+  const initIfNeeded = () => {
+    if (initialized) return;
+    initialized = true;
+    if (options.isHidden() !== false) {
+      finished = true;
+      return;
+    }
+    remainingIds = options
+      .getNotes()
+      .filter(n => n.lifecycle === 'active' && n.placement === 'desktop')
+      .map(n => n.id);
+    if (remainingIds.length === 0) finished = true;
+  };
+
+  const drain = async (): Promise<void> => {
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      initIfNeeded();
+      if (finished || options.shouldStop?.()) return;
+      if (options.hasPendingQuit && await options.hasPendingQuit().catch(() => false)) return;
+      while (remainingIds.length > 0) {
+        if (options.shouldStop?.()) return;
+        const id = remainingIds.shift()!;
+        const note = options.getNotes().find(n => n.id === id);
+        if (!note || note.lifecycle !== 'active' || note.placement !== 'desktop') continue;
+        try {
+          await options.openNote(note);
+        } catch (error) {
+          if (!options.shouldStop?.()) options.onError?.(error);
+        }
+      }
+      finished = true;
+    })().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+
+  return {
+    start() {
+      return drain();
+    },
+    async resume() {
+      if (inFlight) await inFlight.catch(() => undefined);
+      if (!initialized || finished || options.shouldStop?.()) return;
+      return drain();
+    },
+    get finished() { return finished; },
+  };
+}
+
+/**
+ * Restore the center window's initial form before opening the native reveal gate,
+ * then honor any tray/relaunch/Reopen reveal queued while startup was in flight.
+ */
+export function restoreCenterStartup(options: {
+  hidden: boolean | undefined;
+  collapsed: CenterMode;
+  form: Pick<CenterForm, 'mode' | 'dock' | 'normal' | 'collapse' | 'collapseToBar' | 'expand'>;
+  showWindow: () => Promise<void>;
+  markReady: () => Promise<boolean>;
+  readyAttempts?: number;
+  readyRetryMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  shouldStop?: () => boolean;
+}) {
+  return createCenterStartupGate({
+    isHidden: () => options.hidden,
+    form: options.form,
+    showWindow: options.showWindow,
+    markReady: options.markReady,
+    readyAttempts: options.readyAttempts,
+    readyRetryMs: options.readyRetryMs,
+    sleep: options.sleep,
+    shouldStop: options.shouldStop,
+  }).restore(options.collapsed);
 }

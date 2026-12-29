@@ -19,6 +19,7 @@ function setup() {
   let timerId = 0;
   let now = 10000;
   let failSend = false;
+  let invokeHandler = async (cmd, args) => { sent.push({ invoke: cmd, args }); return undefined; };
   function deliver(target, event, payload) {
     for (const entry of [...listeners]) {
       if (entry.event === event && (target == null || entry.target === target)) entry.handler({ payload });
@@ -36,7 +37,9 @@ function setup() {
       clearTimeout(id) { timers.delete(id); },
       require(name) {
         if (name === './windowCommand') return load(label, 'windowCommand');
-        if (name === '@tauri-apps/api/core') return {};
+        if (name === '@tauri-apps/api/core') return {
+          async invoke(cmd, args) { return invokeHandler(cmd, args); },
+        };
         if (name === '@tauri-apps/api/window') return { getCurrentWindow: () => ({ label }) };
         if (name === '@tauri-apps/api/event') return {
           async listen(event, handler, options) {
@@ -70,7 +73,11 @@ function setup() {
     now = end;
     await flush();
   }
-  return { load, sent, listeners, timers, deliver, advance, failSend: () => { failSend = true; } };
+  return {
+    load, sent, listeners, timers, deliver, advance,
+    failSend: () => { failSend = true; },
+    onInvoke: fn => { invokeHandler = fn; },
+  };
 }
 
 test('visibility request waits for the target operation, not event delivery', async () => {
@@ -227,4 +234,83 @@ test('a request that expires in the queue never invokes its handler', async () =
   const ack = bus.sent.find(item => !item.target && item.payload.requestId === secondId).payload;
   assert.equal(ack.success, false);
   assert.match(ack.message, /超时/);
+});
+
+test('showNativeWindow and hideNativeWindow use atomic native commands and fall back only for mocks', async () => {
+  const bus = setup(), mod = bus.load('main');
+  const trace = [];
+  const win = {
+    label: 'main',
+    async show() { trace.push('fallback:show'); },
+    async hide() { trace.push('fallback:hide'); },
+    async setFocus() { trace.push('fallback:focus'); },
+  };
+
+  bus.onInvoke(async (cmd, args) => {
+    trace.push(`${cmd}:${args?.label}:${args?.focus ?? ''}`);
+    return true;
+  });
+  await mod.showNativeWindow(win, true);
+  await mod.hideNativeWindow(win);
+  assert.deepEqual(trace, [
+    'show_native_window:main:true',
+    'hide_native_window:main:',
+  ]);
+
+  trace.length = 0;
+  bus.onInvoke(async () => null);
+  await mod.showNativeWindow(win, true);
+  await mod.hideNativeWindow(win);
+  assert.deepEqual(trace, [
+    'fallback:show',
+    'fallback:focus',
+    'fallback:hide',
+  ]);
+
+  bus.onInvoke(async () => { throw new Error('native window error'); });
+  await assert.rejects(mod.showNativeWindow(win, true), /native window error/);
+});
+
+test('waitForWindowCreated resolves, rejects on error, and times out while cleaning up both listeners', async () => {
+  const bus = setup(), mod = bus.load('main');
+  const active = new Map();
+  let seq = 0;
+  const makeTarget = () => ({
+    once(event, handler) {
+      const id = ++seq;
+      active.set(id, { event, handler });
+      return Promise.resolve(() => { active.delete(id); });
+    },
+  });
+
+  // 1. Success cleans up both created and error listeners + timer.
+  const okPromise = mod.waitForWindowCreated(makeTarget(), 5000);
+  await flush();
+  assert.equal(active.size, 2);
+  assert.equal(bus.timers.size, 1);
+  [...active.values()].find(e => e.event === 'tauri://created').handler({ payload: null });
+  await okPromise;
+  await flush();
+  assert.equal(active.size, 0);
+  assert.equal(bus.timers.size, 0);
+
+  // 2. Native creation error rejects and cleans up both listeners + timer.
+  const errPromise = mod.waitForWindowCreated(makeTarget(), 5000);
+  await flush();
+  [...active.values()].find(e => e.event === 'tauri://error').handler({ payload: 'webview2 failed' });
+  await assert.rejects(errPromise, /webview2 failed/);
+  await flush();
+  assert.equal(active.size, 0);
+  assert.equal(bus.timers.size, 0);
+
+  // 3. Stalled creation times out and cleans up both listeners.
+  const timeoutPromise = mod.waitForWindowCreated(makeTarget(), 3000);
+  const rejected = assert.rejects(timeoutPromise, /超时/);
+  await flush();
+  assert.equal(active.size, 2);
+  await bus.advance(3000);
+  await rejected;
+  await flush();
+  assert.equal(active.size, 0);
+  assert.equal(bus.timers.size, 0);
 });

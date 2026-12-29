@@ -9,6 +9,16 @@ test('the Windows installer keeps the identity used by released PinNote builds',
   const windows = existsSync(override) ? JSON.parse(readFileSync(override, 'utf8')) : {};
   assert.equal(windows.productName ?? common.productName, 'PinNote');
   assert.equal(windows.identifier ?? common.identifier, 'com.pinnote.app');
+  const winMain = windows.app?.windows?.[0];
+  assert.ok(winMain, 'Windows config explicitly overrides the main window');
+  assert.equal(winMain.decorations, true);
+  assert.equal(winMain.transparent, false, 'decorated Windows main window must stay opaque to avoid DWM/WebView2 blank surfaces');
+  assert.equal(winMain.visible, false);
+});
+
+test('macOS Info.plist marks InkPin as an agent app until the center window opens', () => {
+  const plist = readFileSync(new URL('../src-tauri/Info.plist', import.meta.url), 'utf8');
+  assert.match(plist, /<key>LSUIElement<\/key>\s*<true\/>/);
 });
 
 function fixture(repository = 'Zhong0118/InkPin') {

@@ -7,6 +7,7 @@ import { checklistProgress, extractCodeBlocks, listTasks, type ChecklistItem, ty
 import { plainExcerpt } from './excerpt';
 import { displayTitle, noteDot } from './noteAppearance';
 import { fitBounds, normalizeBounds, normalizeDisplays } from './windowGeometry';
+import { showNativeWindow } from './windowVisibility';
 import type { PinNote } from './notesStore';
 
 /** One hover preview window is shared by every capsule and tab and reused. */
@@ -77,5 +78,5 @@ export async function showPreview(note: PinNote) {
   await emitTo(PREVIEW_LABEL, 'preview-show', summary);
   await win.setPosition(isMacPlatform() ? new LogicalPosition(target.x,target.y) : new PhysicalPosition(target.x,target.y));
   if (id !== seq) return;
-  await win.show(); // Deliberately never setFocus or use openNoteWindow here.
+  await showNativeWindow(win); // Deliberately never setFocus or use openNoteWindow here.
 }
