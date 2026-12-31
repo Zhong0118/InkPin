@@ -16,6 +16,7 @@
         "transparent": false,
         "backgroundColor": "#ffffff",
         "shadow": true,
+        "focus": false,
         "visible": false
       }
     ]

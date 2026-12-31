@@ -1,4 +1,6 @@
+mod autostart;
 mod backup;
+mod diag;
 mod external_backup;
 mod portable;
 mod integration;
@@ -7,6 +9,8 @@ mod notes;
 mod perf;
 mod reminders;
 mod updater;
+#[cfg(windows)]
+mod windows_surface;
 
 use std::collections::HashSet;
 use std::fs;
@@ -127,17 +131,6 @@ fn should_ignore_relaunch(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--hidden")
 }
 
-#[cfg(target_os = "windows")]
-fn sync_windows_webview_surface(window: &tauri::WebviewWindow) {
-    let webview: &tauri::Webview = window.as_ref();
-    let _ = webview.show();
-    if let Ok(size) = window.inner_size() {
-        if size.width > 0 && size.height > 0 {
-            let _ = webview.set_size(size);
-        }
-    }
-}
-
 fn run_on_main_sync<T: Send + 'static>(
     app: &AppHandle,
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -163,18 +156,29 @@ fn resolve_target_window(
 }
 
 fn reveal_window_on_main(window: &tauri::WebviewWindow, focus: bool) -> Result<(), String> {
-    let _ = window.unminimize();
-    window.show().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "windows")]
-    sync_windows_webview_surface(window);
-    if focus {
-        let _ = window.set_focus();
+    diag::window(window, "show_native_window before");
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
     }
-    Ok(())
+    let result = window.show().map_err(|e| e.to_string());
+    if result.is_ok() {
+        #[cfg(windows)]
+        windows_surface::sync_windows_webview_surface(window);
+        if focus {
+            let _ = window.set_focus();
+        }
+    }
+    diag::window(window, if result.is_ok() { "show_native_window after" } else { "show_native_window failed" });
+    result
 }
 
 fn hide_window_on_main(window: &tauri::WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(|e| e.to_string())
+    diag::window(window, "hide_native_window before");
+    let result = window.hide().map_err(|e| e.to_string());
+    #[cfg(windows)]
+    let result = result.and_then(|_| windows_surface::verify_hidden(window));
+    diag::window(window, if result.is_ok() { "hide_native_window after" } else { "hide_native_window failed" });
+    result
 }
 
 fn show_main_window_on_main(app: &AppHandle) -> Result<bool, String> {
@@ -959,7 +963,7 @@ async fn animate_note_window(
 
 #[tauri::command]
 fn startup_hidden() -> bool {
-    std::env::args().any(|arg| arg == "--hidden")
+    std::env::args_os().any(|arg| arg == "--hidden")
 }
 
 #[tauri::command]
@@ -1224,17 +1228,6 @@ fn list_ghost_notes(app: AppHandle) -> Result<Vec<String>, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(target_os = "macos")]
-    let autostart = tauri_plugin_autostart::Builder::new()
-        .app_name("PinNote")
-        .args(["--hidden"])
-        .macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent);
-
-    #[cfg(not(target_os = "macos"))]
-    let autostart = tauri_plugin_autostart::Builder::new()
-        .app_name("PinNote")
-        .args(["--hidden"]);
-
     // Queue at IPC receipt so overlapping writes, draft flags and reads from the
     // same window reach storage in order. Tauri replies after the handler returns.
     let (storage, requests) = std::sync::mpsc::channel();
@@ -1261,12 +1254,13 @@ pub fn run() {
         })
         .expect("cannot start the note storage thread");
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Must be registered first: a second launch hands over to the running app
         // instead of opening another writer for the same notes.json and MCP port.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if should_ignore_relaunch(&args) {
+            let hidden = should_ignore_relaunch(&args);
+            diag::log(app, format!("secondary_launch argc={} hidden={hidden}", args.len()));
+            if hidden {
                 return;
             }
             show_main_window(app);
@@ -1278,8 +1272,19 @@ pub fn run() {
         .manage(ShownDesktopNotes(Mutex::new(HashSet::new())))
         .manage(GhostWindows(Mutex::new(HashSet::new())))
         .manage(QuitLock(Mutex::new(QuitState::default())))
-        .manage(MainWindowLock(Mutex::new(MainWindowState::default())))
-        .plugin(autostart.build())
+        .manage(MainWindowLock(Mutex::new(MainWindowState::default())));
+    #[cfg(not(windows))]
+    let builder = {
+        let autostart = tauri_plugin_autostart::Builder::new()
+            .app_name("PinNote")
+            .args(["--hidden"]);
+        #[cfg(target_os = "macos")]
+        let autostart = autostart.macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent);
+        builder.plugin(autostart.build())
+    };
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1333,6 +1338,15 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            diag::startup(app.handle());
+            let main = app.get_webview_window("main");
+            if let Some(window) = &main {
+                diag::window(window, "initial");
+                #[cfg(windows)]
+                windows_surface::attach_diagnostics(window);
+            }
+            #[cfg(windows)]
+            autostart::get_autostart_status(app.handle().clone());
             portable::finish_restore(&data_dir(app.handle())?).map_err(|e| e.to_string())?;
             app.manage(updater::UpdateState::load(data_file(
                 app.handle(),
@@ -1344,7 +1358,7 @@ pub fn run() {
             updater::start_background_checks(app.handle().clone());
             backup::start(app.handle().clone());
 
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = main {
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
@@ -1352,8 +1366,8 @@ pub fn run() {
                     }
                 });
 
-                if std::env::args().any(|arg| arg == "--hidden") {
-                    let _ = window.hide();
+                if startup_hidden() {
+                    let _ = hide_window_on_main(&window);
                 }
             }
 
@@ -1410,6 +1424,10 @@ pub fn run() {
             set_main_note_id,
             quit_save_complete,
             pending_quit,
+            autostart::get_autostart_status,
+            autostart::set_autostart,
+            autostart::open_startup_settings,
+            diag::log_startup_event,
             startup_hidden,
             main_window_ready,
             show_center_window,

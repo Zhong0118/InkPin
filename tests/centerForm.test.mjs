@@ -42,6 +42,10 @@ export const invoke = async (cmd, args) => {
   }
   if (cmd === 'hide_native_window') {
     const label = args?.label ?? 'main';
+    if (label === 'center-dock' && n().dockHideFailures > 0) {
+      n().dockHideFailures--;
+      throw new Error('dock hide failed');
+    }
     if (label === 'center-dock') n().dockVisible = false;
     else n().visible = false;
     return true;
@@ -65,6 +69,7 @@ export class LogicalSize { constructor(width, height) { Object.assign(this, { wi
 const size = (w, h) => ({ width: w, height: h, toLogical: () => ({ width: w, height: h }) });
 export const getCurrentWindow = () => ({
   label: 'main',
+  isVisible: async () => n().visible,
   outerPosition: async () => ({ x: n().frame.x, y: n().frame.y }),
   outerSize: async () => size(n().frame.width, n().frame.height),
   innerSize: async () => size(n().frame.width, n().frame.height),
@@ -121,9 +126,16 @@ let form = compileModule(esm('centerForm.svelte.ts'), { generate: 'client', file
 writeFileSync(`${out}/centerForm.mjs`, form);
 const { CenterForm, createCenterActionQueue, createCenterStartupGate, createDesktopRestoreQueue, reportMainWindowReady, restoreCenterStartup } = await import(pathToFileURL(`${out}/centerForm.mjs`).href);
 
+writeFileSync(`${out}/windows.mjs`, `
+export const isMacPlatform = () => false;
+export const canAnimateWindow = () => false;
+export function animateWindow() { throw new Error('unexpected Windows animation'); }`);
+writeFileSync(`${out}/windowsForm.mjs`, form.replace(/\.\/(settings|nativeMotion)\.mjs/g, './windows.mjs'));
+const windows = await import(pathToFileURL(`${out}/windowsForm.mjs`).href);
+
 const work = { position: { x: 0, y: 25 }, size: { width: 1512, height: 957 } };
 const second = { position: { x: 1512, y: 0 }, size: { width: 1920, height: 1080 } };
-function setup({ monitors = [work], persist = async () => {}, dockExists = true, canTransition } = {}) {
+function setup({ Form = CenterForm, monitors = [work], persist = async () => {}, dockExists = true, canTransition } = {}) {
   const store = new Map();
   globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
   const native = globalThis.native = {
@@ -138,11 +150,77 @@ function setup({ monitors = [work], persist = async () => {}, dockExists = true,
     },
   };
   const statuses = [];
-  const form = new CenterForm({ persist, notes: () => [], title: () => '', status: s => statuses.push(s), edgeSnap: () => true, canTransition });
+  const form = new Form({ persist, notes: () => [], title: () => '', status: s => statuses.push(s), edgeSnap: () => true, canTransition });
   form.normal = { x: 300, y: 200, width: 900, height: 600, scaleFactor: 1 };
   return { form, native, statuses };
 }
 const tick = () => new Promise(r => setTimeout(r, 0));
+
+test('Windows hidden startup ignores delayed focus but honors an explicit reveal', async () => {
+  const { form, native } = setup({ Form: windows.CenterForm });
+  localStorage.setItem('pinnote.center', JSON.stringify({ mode: 'bar' }));
+  form.restore();
+  native.visible = false;
+  const gate = windows.createCenterStartupGate({
+    isHidden: () => true, form,
+    showWindow: async () => { native.visible = true; },
+    markReady: async () => false,
+  });
+  await gate.restore(form.mode);
+  await tick();
+  await form.adoptShown(false);
+  assert.equal(native.visible, false);
+  assert.equal(form.mode, 'bar');
+  assert.equal(native.dockVisible, false);
+  assert.equal(native.calls.length, 0);
+
+  native.dockVisible = true;
+  await form.adoptShown(true);
+  assert.equal(native.visible, true);
+  assert.equal(form.mode, 'window');
+  assert.equal(native.dockVisible, false);
+  assert.ok(native.calls.some(c => c.cmd === 'show_native_window' && c.args.focus));
+});
+
+test('Windows focus only reconciles an already visible window and never force-shows it', async () => {
+  const { form, native } = setup({ Form: windows.CenterForm });
+  form.mode = 'bar';
+  native.dockVisible = true;
+  await form.adoptShown(false);
+  assert.equal(form.mode, 'window');
+  assert.equal(native.dockVisible, false);
+  assert.ok(!native.calls.some(c => c.cmd === 'show_native_window' || c.cmd === 'show'));
+});
+
+test('Windows focus retries a failed dock hide without force-showing the main window', async t => {
+  const { form, native } = setup({ Form: windows.CenterForm });
+  form.mode = 'handle';
+  native.dockVisible = true;
+  native.dockHideFailures = 2;
+  const warn = t.mock.method(console, 'warn', () => {});
+  await form.adoptShown(false);
+  assert.equal(native.dockVisible, false);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.equal(native.calls.filter(c => c.cmd === 'hide_native_window').length, 3);
+  assert.ok(!native.calls.some(c => c.cmd === 'show_native_window' || c.cmd === 'show'));
+});
+
+test('Windows collapse keeps matching hidden bounds but restores a displaced frame', async () => {
+  const { form, native } = setup({ Form: windows.CenterForm });
+  const moves = [];
+  form.applyOuter = async bounds => { moves.push(bounds); };
+  await form.collapseToBar();
+  assert.equal(form.mode, 'bar');
+  assert.equal(native.visible, false);
+  assert.equal(native.dockVisible, true);
+  assert.equal(moves.length, 0);
+  await form.adoptShown(true);
+  await form.collapse('left', undefined, { ...form.normal, x: native.frame.x + 1 });
+  assert.equal(moves.length, 0);
+  await form.adoptShown(true);
+  await form.collapse('left', undefined, { ...form.normal, x: native.frame.x + 20 });
+  assert.equal(moves.length, 1);
+});
 
 test('drag-to-edge collapse fades out from where it was released, not back toward the old frame', async () => {
   const { form, native } = setup();
@@ -345,7 +423,7 @@ test('a tray or relaunch reveal arriving mid-collapse during startup is queued a
   const requestNativeReveal = () => {
     if (ready) {
       native.visible = true;
-      void form.adoptShown();
+      void form.adoptShown(true);
     } else {
       pendingReveal = true;
     }
@@ -697,7 +775,7 @@ test('external reopen arriving mid-collapse reconciles back to window mode and h
   await tick();
   // Simulate tray/Reopen showing and focusing Center mid-collapse fade.
   native.visible = true;
-  void form.adoptShown();
+  void form.adoptShown(true);
   resumeFade();
   await collapsing;
 

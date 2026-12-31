@@ -14,6 +14,7 @@ test('the Windows installer keeps the identity used by released PinNote builds',
   assert.equal(winMain.decorations, true);
   assert.equal(winMain.transparent, false, 'decorated Windows main window must stay opaque to avoid DWM/WebView2 blank surfaces');
   assert.equal(winMain.visible, false);
+  assert.equal(winMain.focus, false);
 });
 
 test('macOS Info.plist marks InkPin as an agent app until the center window opens', () => {

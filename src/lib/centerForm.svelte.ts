@@ -166,6 +166,8 @@ export class CenterForm {
       await hideNativeWindow(win);
     }
     if (mac) await this.#animate({ alpha: 1, duration: 0 });
+    else if (Math.abs(from.x - restore.x) <= 1 && Math.abs(from.y - restore.y) <= 1
+      && Math.abs(from.width - restore.width) <= 1 && Math.abs(from.height - restore.height) <= 1) return;
     await this.applyOuter(restore);
   }
 
@@ -229,7 +231,11 @@ export class CenterForm {
       return normalizeBounds({ x: p.x, y: p.y, width: s.width, height: s.height, scaleFactor: scale }, mac);
     } catch { return undefined; }
   }
-  async #hideDock() { this.#dockKind = undefined; await (await WebviewWindow.getByLabel('center-dock'))?.hide(); }
+  async #hideDock() {
+    this.#dockKind = undefined;
+    const dock = await WebviewWindow.getByLabel('center-dock');
+    if (dock) await hideNativeWindow(dock);
+  }
   /** Re-place the handle after its display, work area or neighbouring tabs changed. */
   async relayoutHandle() {
     if (this.mode === 'window' || this.#busy) return;
@@ -247,8 +253,7 @@ export class CenterForm {
 
   // ---- transitions ----
   #next: (() => Promise<void>) | undefined;
-  #transition: 'collapse' | 'expand' | 'adopt' | null = null;
-  #hiding = false;
+  #focusOnly = false;
   #aborted = false;
   /** True when the most recent transition exited early because `canTransition()` returned false. */
   get aborted() { return this.#aborted; }
@@ -263,18 +268,24 @@ export class CenterForm {
         try { await current(); }
         catch (error) {
           this.host.status(`窗口切换失败：${error}`);
-          if (this.normal) {
+          if (!this.#focusOnly && this.normal) {
             const displays = await this.displays().catch(() => []);
             const target = displays.length ? restoreFrame(this.normal, this.normal, displays) : this.normal;
             await getCurrentWindow().setMinSize(new LogicalSize(CENTER_WINDOW_MIN.width, CENTER_WINDOW_MIN.height)).catch(() => {});
             await this.applyOuter(target).catch(() => {});
           }
-          if (mac) await animateWindow({ alpha: 1, duration: 0 }).catch(() => {});
-          await showNativeWindow(getCurrentWindow()).catch(() => {}); await this.#hideDock().catch(() => {});
+          if (!this.#focusOnly) {
+            if (mac) await animateWindow({ alpha: 1, duration: 0 }).catch(() => {});
+            await showNativeWindow(getCurrentWindow()).catch(() => {});
+          }
           this.mode = 'window';
+          try { await this.#hideDock(); }
+          catch {
+            console.warn('重试隐藏便签中心小条');
+            await this.#hideDock().catch(() => this.host.status('无法隐藏便签中心小条，请重新收起再展开'));
+          }
         } finally {
-          this.#transition = null;
-          this.#hiding = false;
+          this.#focusOnly = false;
         }
       }
     } finally { this.#busy = false; this.save(); }
@@ -286,7 +297,6 @@ export class CenterForm {
   collapse(side?: CenterSide, pointer?: Pointer, normal?: Bounds, dock?: CenterDock) {
     return this.#run(async () => {
       if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
-      this.#transition = 'collapse';
       if (this.mode === 'handle' && side && side !== this.dock.side) {
         this.dock = { ...this.dock, side };
         await this.#showDock('handle', await this.handleFrame());
@@ -310,7 +320,6 @@ export class CenterForm {
         await this.#hideDock().catch(() => {});
         return;
       }
-      this.#hiding = true;
       await this.#hideFaded(current, keep, nextSide, handle);
       this.mode = 'handle';
       this.host.status('已收起到边缘 · 点击把手恢复');
@@ -319,7 +328,6 @@ export class CenterForm {
   collapseToBar() {
     return this.#run(async () => {
       if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
-      this.#transition = 'collapse';
       if (this.mode !== 'window') return;
       if (!await this.#saved()) return;
       if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
@@ -334,7 +342,6 @@ export class CenterForm {
         await this.#hideDock().catch(() => {});
         return;
       }
-      this.#hiding = true;
       await this.#hideFaded(current, this.normal, 'up', bar);
       this.mode = 'bar';
       this.host.status('已收起为条 · 点击条恢复');
@@ -355,7 +362,6 @@ export class CenterForm {
   /** Restore the remembered normal frame from the handle or strip. */
   expand() {
     return this.#run(async () => {
-      this.#transition = 'expand';
       if (this.mode === 'window') { await showNativeWindow(getCurrentWindow(), true); return; }
       const from = this.mode;
       const displays = await this.displays();
@@ -370,30 +376,22 @@ export class CenterForm {
       this.host.status('已恢复便签中心');
     });
   }
-  /** Shown from outside (tray, relaunch, Reopen) while collapsed or mid-collapse: reconcile to window mode. */
+  /** Only explicit reveals can interrupt a transition or show the native window. */
   async adoptShown(fromExternalReveal = false) {
-    if (this.#detaching) return;
-    if (this.#busy) {
-      if (fromExternalReveal || (this.#transition === 'collapse' && this.#hiding)) {
-        this.#next = () => this.#adoptNow();
-      }
-      return;
-    }
-    if (this.mode === 'window') return;
-    return this.#run(() => this.#adoptNow());
-  }
-  async #adoptNow() {
-    if (this.mode === 'window') return;
-    this.#transition = 'adopt';
-    this.mode = 'window';
-    if (mac) await animateWindow({ alpha: 1, duration: 0 }).catch(() => {});
-    // A display may have gone while hidden: pull the frame back onto one.
-    const displays = await this.displays();
-    const { bounds } = await this.readOuter();
-    if (!validWindow(bounds, displays)) await this.applyOuter(restoreFrame(this.normal, bounds, displays));
-    await showNativeWindow(getCurrentWindow(), true);
-    await this.#hideDock();
-    this.save();
+    if (this.#detaching || (!fromExternalReveal && (this.#busy || this.mode === 'window'))) return;
+    return this.#run(async () => {
+      const win = getCurrentWindow();
+      this.#focusOnly = !fromExternalReveal;
+      if (!fromExternalReveal && win.isVisible && !await win.isVisible().catch(() => false)) return;
+      this.mode = 'window';
+      if (fromExternalReveal && mac) await animateWindow({ alpha: 1, duration: 0 }).catch(() => {});
+      // A display may have gone while hidden: pull the frame back onto one.
+      const displays = await this.displays();
+      const { bounds } = await this.readOuter();
+      if (!validWindow(bounds, displays)) await this.applyOuter(restoreFrame(this.normal, bounds, displays));
+      if (fromExternalReveal) await showNativeWindow(win, true);
+      await this.#hideDock();
+    });
   }
   async setPinned(next: boolean) {
     const previous = this.pinned;

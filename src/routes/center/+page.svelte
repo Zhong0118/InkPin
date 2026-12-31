@@ -956,6 +956,21 @@
     let unmounted = false;
     shuttingDown = false;
     actionQueue.clearPending();
+    const logStartup = (event: string, detail: string) => {
+      if (isNativeApp()) void invoke('log_startup_event', { event, detail }).catch(() => undefined);
+    };
+    const checkShownDom = async () => {
+      if (!isNativeApp()) return;
+      const win = getCurrentWindow();
+      if (!win.isVisible || !await win.isVisible().catch(() => false)) return;
+      requestAnimationFrame(() => {
+        if (unmounted || form.mode !== 'window') return;
+        if (!mainEl) return logStartup('dom', 'missing');
+        const rect = mainEl.getBoundingClientRect(), style = getComputedStyle(mainEl);
+        logStartup('dom', document.hidden || style.visibility !== 'visible' ? 'hidden'
+          : !rect.width || !rect.height ? 'zero_size' : Number(style.opacity) === 0 ? 'transparent' : 'ok');
+      });
+    };
     const readStartupHidden = async () => {
       if (hidden !== undefined) return hidden;
       try {
@@ -963,6 +978,7 @@
       } catch {
         // Leave unknown until a retry succeeds; never assume visible startup on native IPC error.
       }
+      logStartup('startup_hidden', String(hidden ?? 'unknown'));
       return hidden;
     };
     const invokeMainWindowReady = async () => {
@@ -1004,13 +1020,17 @@
       const registered = await registerGlobalShortcuts(appSettings.shortcuts, { toggleWindow: toggleDesktop, newNote: () => void actionQueue.queueReopen(() => create()), quickCapture: () => void openQuickCapture() });
       shortcutStatus = registered.ok || registered.cancelled ? '' : `全局快捷键注册失败：${registered.message}`;
       const session = restoreSession();
+      logStartup('saved_mode', session.mode);
       const all = await form.displays();
       if (validWindow(session.window, all)) await form.applyOuter(fitBounds(session.window, all));
       if (form.pinned) await getCurrentWindow().setAlwaysOnTop(true);
       const collapsed = form.mode;
       await waitForPaint();
       await readStartupHidden();
-      await startupGate.restore(collapsed);
+      const result = await startupGate.restore(collapsed);
+      logStartup('restore', !result.reported ? 'deferred' : result.pendingReveal ? 'reveal'
+        : hidden === undefined ? 'unknown' : hidden ? 'hidden' : form.mode);
+      if (form.mode === 'window') void checkShownDom();
       if (status === '正在加载…') status = '';
       // Restore desktop notes outside `setup` so quit/update saves never block on other windows.
       void desktopRestore.start();
@@ -1023,7 +1043,9 @@
       status = String(e);
       await readStartupHidden();
       await waitForPaint();
+      logStartup('restore', 'error');
       await startupGate.recoverAfterError().catch(() => undefined);
+      void checkShownDom();
     });
     const changes = listen<WireNoteChange>('notes-changed', async (event) => {
       const payload = await receiveNoteChange(event.payload);
@@ -1094,15 +1116,15 @@
       if (payload.action === 'new') void actionQueue.queueReopen(async () => { await form.expand(); await create(); });
       else {
         if (payload.action === 'expand' || payload.action === 'detach') actionQueue.cancelPendingClose();
-        void form.dockAction(payload);
+        void form.dockAction(payload).then(() => { if (payload.action === 'expand') void checkShownDom(); });
       }
     });
     const centerReveal = listen('center-reveal-requested', () => {
       actionQueue.cancelPendingClose();
-      void form.adoptShown(true);
+      void form.adoptShown(true).then(checkShownDom);
     });
     const focus = getCurrentWindow().onFocusChanged(({ payload }) => {
-      if (payload) void form.adoptShown();
+      if (payload && readyReported) void form.adoptShown(false);
     });
     let displaySignature = '';
     const clockTimer = setInterval(() => (clock = Date.now()), 60000);

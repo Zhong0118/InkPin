@@ -5,7 +5,6 @@
   import { emit } from '@tauri-apps/api/event';
   import { invoke } from '@tauri-apps/api/core';
   import { getVersion } from '@tauri-apps/api/app';
-  import { disable, enable, isEnabled } from '@tauri-apps/plugin-autostart';
   import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener';
   import { ArrowLeft, Palette, AppWindow, Keyboard, Plug, Database, Check, RotateCcw, FolderOpen, Copy, RefreshCw, Download, ArchiveRestore, HardDriveDownload, FolderDown, ScrollText } from 'lucide-svelte';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
@@ -41,7 +40,18 @@
   let pending: AppSettings | undefined;
   let recordingFor = $state<keyof AppSettings['shortcuts'] | null>(null);
   let shortcutError = $state('');
+  type AutostartStatus = {
+    registered: boolean;
+    commandMatches: boolean;
+    approved: 'enabled' | 'disabled' | 'missing' | 'unknown';
+    effective: boolean | null;
+    reason?: string;
+    win32Error?: number;
+    canOpenSystemSettings: boolean;
+  };
+  let autoStartBusy = $state(false);
   let autoStartStatus = $state('');
+  let showStartupSettings = $state(false);
   let dataPath = $state('');
   let dataStatus = $state('');
   let updateStatus = $state('');
@@ -160,6 +170,9 @@
     void loadSettings().then(s => { settings = s; void syncAutoStart(); });
     void invoke<string>('app_data_path').then(p => dataPath = p).catch(() => undefined);
     void getVersion().then(v => version = v).catch(() => version = '');
+    const refreshStartup = () => { if (category === 'window') void syncAutoStart(); };
+    window.addEventListener('focus', refreshStartup);
+    return () => window.removeEventListener('focus', refreshStartup);
   });
 
   /** Persist natively; "saved" is broadcast only after the write succeeded. */
@@ -192,20 +205,40 @@
     if (isNativeApp()) void emit('appearance-preview', appearance);
   }
 
-  async function syncAutoStart() {
-    try { const on = await isEnabled(); if (settings && on !== settings.autoStart) settings = { ...settings, autoStart: on }; } catch { /* preview */ }
-  }
-  async function setAutoStart(value: boolean) {
-    if (!settings) return;
-    try {
-      if (value) await enable(); else await disable();
-      const on = await isEnabled();
-      autoStartStatus = on === value ? '' : '系统启动项状态与设置不一致';
-      patch('autoStart', on);
-    } catch {
-      autoStartStatus = '开机自启设置失败，请使用安装版运行后重试';
-      await syncAutoStart();
+  async function syncAutoStart(enabled?: boolean) {
+    if (!settings || autoStartBusy) return;
+    if (!isNativeApp()) {
+      if (enabled !== undefined) patch('autoStart', enabled);
+      return;
     }
+    autoStartBusy = true;
+    try {
+      const status = enabled === undefined
+        ? await invoke<AutostartStatus>('get_autostart_status')
+        : await invoke<AutostartStatus>('set_autostart', { enabled });
+      showStartupSettings = status.canOpenSystemSettings && status.approved === 'disabled';
+      autoStartStatus = status.reason ?? '';
+      if (status.win32Error != null) autoStartStatus += `（Windows 错误 ${status.win32Error}）`;
+      if (status.effective !== null) {
+        const next = { ...settings, autoStart: status.effective };
+        if (enabled === undefined) settings = next;
+        else await commit(next);
+      }
+    } catch {
+      autoStartStatus = '无法确认开机自启状态，请重新打开设置后重试';
+    } finally {
+      autoStartBusy = false;
+    }
+  }
+  function setAutoStart(input: HTMLInputElement) {
+    const enabled = input.checked;
+    // Keep the switch at its last confirmed value until the native read-back.
+    input.checked = settings!.autoStart;
+    void syncAutoStart(enabled);
+  }
+  async function openStartupSettings() {
+    try { await invoke('open_startup_settings'); }
+    catch { autoStartStatus = '无法打开系统设置，请在任务管理器的“启动应用”中启用 PinNote'; }
   }
 
   function setShortcut(key: keyof AppSettings['shortcuts'], value: string) {
@@ -314,8 +347,13 @@
           <input type="checkbox" role="switch" checked={settings.appearance.reduceMotion} onchange={e => patchAppearance({ reduceMotion: e.currentTarget.checked })} /></label>
       {:else if category === 'window'}
         <h2>窗口与便签</h2>
-        <label class="row"><div><b>开机自启</b>{#if autoStartStatus}<small class="warn">{autoStartStatus}</small>{/if}</div>
-          <input type="checkbox" role="switch" checked={settings.autoStart} onchange={e => void setAutoStart(e.currentTarget.checked)} /></label>
+        <div class="row">
+          <div><label for="auto-start"><b>开机自启</b></label>
+            {#if autoStartStatus}<small class="warn" role="status">{autoStartStatus}</small>{/if}
+            {#if showStartupSettings}<small><button class="link" onclick={openStartupSettings}>打开系统启动项</button></small>{/if}
+          </div>
+          <input id="auto-start" type="checkbox" role="switch" disabled={autoStartBusy} checked={settings.autoStart} onchange={e => setAutoStart(e.currentTarget)} />
+        </div>
         <label class="row"><div><b>拖到边缘时收起</b><small>拖到屏幕左侧或右侧即可收起</small></div>
           <input type="checkbox" role="switch" checked={settings.behavior.edgeSnap} onchange={e => patch('behavior', { ...settings!.behavior, edgeSnap: e.currentTarget.checked })} /></label>
         <label class="row"><div><b>悬停预览</b><small>指针停在胶囊或贴边标签上时显示预览</small></div>
