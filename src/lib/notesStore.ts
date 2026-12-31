@@ -83,6 +83,9 @@ const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingNotes = new Map<string, PinNote>();
 let pendingSave: Promise<void> = Promise.resolve();
 const revisions = new Map<string, number>();
+const preserveVersion = new Set<string>();
+export function editGeneration(id: string) { return edits.get(id)?.gen ?? 0; }
+export function savedRevision(note: PinNote) { return Math.max(note.revision, revisions.get(note.id) ?? 0); }
 export function hasPendingSave(id: string) { return pendingNotes.has(id); }
 
 // ---- Local edit state of this window ---------------------------------------
@@ -145,6 +148,7 @@ export class NoteConflictError extends Error {
   constructor(public id: string) { super('VERSION_CONFLICT: 便签已在别处修改，你的草稿已保留，请选择保留哪个版本'); }
 }
 export function discardPendingSave(id: string) {
+  preserveVersion.delete(id);
   clearTimeout(timers.get(id)); timers.delete(id); pendingNotes.delete(id); scopes.delete(id); pendingGen.delete(id);
   conflicts.delete(id);
   const e = editState(id); e.saved = e.gen; e.flagged = true; releaseIfClean(id);
@@ -176,8 +180,8 @@ export function classifyChange(change: NoteChange, local: { label: string; revis
   if (!remote || metadataOps.has(change.op)) return 'apply';
   // The editor's copy can lag behind this window's own confirmed saves.
   if (remote.revision <= Math.max(local.revision, revisions.get(change.id) ?? 0)) return 'ignore';
-  // The board shares the center's window label but writes independently of its editor.
-  if (change.by === local.label && change.op !== 'toggleTask') {
+  // The board and history share the center's label but write independently of its editor.
+  if (change.by === local.label && change.op !== 'toggleTask' && change.op !== 'undo') {
     if (change.op === 'save') return 'ignore';
     adoptRevision(change.id, remote.revision); return 'apply'; // this window's own action
   }
@@ -279,7 +283,11 @@ export async function noteOperation(note: PinNote, op: string, extra: Record<str
       Object.assign(note,{theme,customColor,opacity,alwaysOnTop,starredAt,tags});
     } else if (op === 'window') {
       note.window = result.window;
-    } else { revisions.set(note.id, result.revision); Object.assign(note, result); }
+    } else {
+      // An undo can return before its broadcast. Let the editor classify that body first.
+      if (op !== 'undo') revisions.set(note.id, result.revision);
+      Object.assign(note, result);
+    }
   }
   return result;
 }
@@ -404,6 +412,12 @@ export async function flushNoteSave(id?: string) {
   return pendingSave;
 }
 
+/** Called immediately after the editor has delivered the accepted text through onChange. */
+export function flushAppliedEdit(id: string) {
+  if (pendingNotes.has(id) && scopes.get(id) !== 'window') preserveVersion.add(id);
+  return flushNoteSave(id);
+}
+
 async function saveOne(id: string) {
   const note = pendingNotes.get(id);
   if (!note) return;
@@ -426,7 +440,7 @@ async function saveOne(id: string) {
   try {
     // Only a new note needs the full record; every other save sends just its fields.
     result = await invoke<PinNote>("note_operation", { request: {
-      id, op, expectedRevision: revision, patch, ...(op === "create" ? { note: next } : {}),
+      id, op, expectedRevision: revision, patch, ...(preserveVersion.has(id) && { preserveVersion: true }), ...(op === "create" ? { note: next } : {}),
     } });
   } catch (error) {
     // The note changed underneath this draft: keep the draft and ask, never retry blind.
@@ -444,6 +458,7 @@ async function saveOne(id: string) {
     if (op !== "window") revisions.set(id, result.revision);
     void applyNoteChange({ id, note: result });
   }
+  if (op === "save") preserveVersion.delete(id);
   // A newer draft may have arrived while the native write was in flight.
   if (pendingNotes.get(id) === note) { pendingNotes.delete(id); scopes.delete(id); pendingGen.delete(id); }
   // Clean only up to the edits this text contained; later typing stays protected.

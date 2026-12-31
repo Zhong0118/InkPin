@@ -182,7 +182,7 @@
       bind:this={input}
       bind:value={raw}
       rows="2"
-      placeholder="写便签，可加 #标签、@30m 提醒或 [] 待办"
+      placeholder="写便签，可加 #标签、[] 待办、@明天9点 或 @Friday 6pm"
       aria-label="快速速记输入"
       readonly={saving || savedFlash}
       onkeydown={keydown}
@@ -209,7 +209,7 @@
     <button type="button" class="dest-btn" class:desktop={toDesktop} onclick={() => (toDesktop = !toDesktop)}>
       <Monitor size={12} />{toDesktop ? '直接贴到桌面' : '存入便签中心'}
     </button>
-    <span class="hint">{mac ? '⌘' : 'Ctrl+'}Enter 贴桌面 · Shift+Enter 换行</span>
+    <span class="hint" title="提醒示例：@30m、@后天下午3点、@tomorrow 9am">{mac ? '⌘' : 'Ctrl+'}Enter 贴桌面 · Shift+Enter 换行</span>
     {#if raw}<button type="button" disabled={saving} onclick={clearDraft}>清空</button>{/if}
     <button type="button" class="send-btn" disabled={!parsed.content.trim() || saving} onclick={() => void submit(toDesktop)}>
       {#if savedFlash}已保存{:else}<CornerDownLeft size={12} />保存{/if}

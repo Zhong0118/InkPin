@@ -242,3 +242,38 @@ test('loading keeps edit time, star and tags', async () => {
   assert.deepEqual([...notes.a.tags], ['工作']);
   assert.equal('starredAt' in notes.b || 'tags' in notes.b || 'editedAt' in notes.b, false);
 });
+
+test('undoing an agent checkbox from settings leaves the editor free to adopt the broadcast', async () => {
+  const open = { id:'a', title:'', content:'- [x] task', revision:2 };
+  const restored = { ...open, content:'- [ ] task', revision:3 };
+  for (const dirty of [false, true]) {
+    const store = loadStore(async () => structuredClone(restored));
+    const fresh = structuredClone(open);
+    const result = await store.noteOperation(fresh,'undo',{ historyId:99 });
+    if (dirty) store.markEdited('a');
+    const change = { id:'a', op:'undo', by:'main', note:result };
+    assert.equal(store.classifyChange(change, { ...open, label:'main' }), dirty ? 'conflict' : 'apply');
+  }
+});
+
+test('accepted editor action flushes normally and preserves just the pre-apply version', async () => {
+  const writes = [];
+  const store = loadStore(async (command, { request }) => {
+    assert.equal(command, 'note_operation');
+    writes.push(request);
+    return { ...request.patch, id: request.id, revision: request.expectedRevision + 1 };
+  });
+  const note = { id: 'a', title: 'title', content: 'accepted', revision: 7, window: {} };
+  const initial = store.editGeneration(note.id);
+  store.scheduleNoteSave(note, undefined, 'body');
+  assert.ok(store.editGeneration(note.id) > initial);
+  await store.flushAppliedEdit(note.id);
+  assert.equal(store.savedRevision(note), 8);
+  assert.equal(writes[0].preserveVersion, true);
+  assert.equal(writes[0].op, 'save');
+  assert.equal(writes[0].expectedRevision, 7);
+  store.scheduleNoteSave({ ...note, content: 'undo' }, undefined, 'body');
+  await store.flushNoteSave(note.id);
+  assert.equal(writes[1].preserveVersion, undefined);
+  assert.equal(writes[1].expectedRevision, 8);
+});

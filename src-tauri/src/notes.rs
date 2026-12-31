@@ -24,6 +24,18 @@ pub fn note_draft(
     Ok(())
 }
 
+/// Read the durable body and revision together, after this window's queued saves.
+#[tauri::command]
+pub fn saved_note_for_copy(app: AppHandle, id: String) -> Result<Value, String> {
+    let lock = app.state::<NotesFileLock>();
+    let _guard = lock.0.lock().map_err(|_| "Cannot lock notes")?;
+    let drafts = app.state::<Drafts>();
+    if drafts.0.lock().map_err(|_| "Cannot lock drafts")?.contains_key(&id) {
+        return Err("EDITOR_BUSY: 便签有未保存的草稿，请先保存再复制".into());
+    }
+    load(&app)?["notes"].get(&id).cloned().ok_or_else(|| "便签已不存在".into())
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -224,6 +236,13 @@ fn take_file(path: &std::path::Path) -> Result<Value, String> {
 }
 
 /// Tags: trimmed, at most 20 characters, no '#', no duplicates, at most 12 per note.
+// An expanded desktop note owns its editor. Capsules and edge tabs edit in the center.
+pub fn owns_editor(note: &Value, id: &str, owner: &str) -> bool {
+    note["lifecycle"] == "active" && if note["placement"] == "desktop" && note["window"]["collapsed"] != true {
+        owner.strip_prefix("note-") == Some(id)
+    } else { owner == "main" }
+}
+
 pub fn clean_tags(tags: &Value) -> Result<Vec<String>, String> {
     let list = tags.as_array().ok_or("Invalid tags")?;
     let mut out: Vec<String> = Vec::new();
@@ -243,6 +262,47 @@ pub fn clean_tags(tags: &Value) -> Result<Vec<String>, String> {
         return Err("每张便签最多 12 个标签".into());
     }
     Ok(out)
+}
+
+pub fn validate_colors(patch: &Value) -> Result<(), String> {
+    if let Some(theme) = patch.get("theme") {
+        if !matches!(
+            theme.as_str(),
+            Some("paper" | "cream" | "mint" | "rose" | "sky" | "grape" | "ink" | "custom")
+        ) {
+            return Err("Invalid theme".into());
+        }
+    }
+    if let Some(color) = patch.get("customColor") {
+        let text = color.as_str().ok_or("Invalid color")?;
+        if text.len() != 7
+            || !text.starts_with('#')
+            || !text[1..].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err("Invalid color".into());
+        }
+    }
+    Ok(())
+}
+
+fn toggle_mark(note: &mut Value, target: &Value, restore: Option<&str>) -> Result<(), String> {
+    if note["lifecycle"] != "active" {
+        return Err("便签已移出普通列表，请先恢复".into());
+    }
+    let content = note["content"].as_str().ok_or("Invalid content")?;
+    // Undo only if this row still has the state produced by the original toggle.
+    let expected = target["checked"].as_bool().map(|checked| if restore.is_some() { !checked } else { checked });
+    let item = crate::journal::checklist_items(content)
+        .find(|item| Some(item.line as u64) == target["lineIndex"].as_u64())
+        .filter(|item| Some(item.text) == target["text"].as_str()
+            && Some(item.checked) == expected)
+        .ok_or("TASK_CHANGED: 待办已更新")?;
+    let mut content = content.to_owned();
+    content.replace_range(item.mark_offset..item.mark_offset + 1,
+        restore.unwrap_or(if item.checked { " " } else { "x" }));
+    note["content"] = json!(content);
+    note["editedAt"] = json!(now());
+    Ok(())
 }
 
 pub fn mutate(file: &mut Value, request: &Value) -> Result<Value, String> {
@@ -309,24 +369,19 @@ pub fn mutate(file: &mut Value, request: &Value) -> Result<Value, String> {
         }
         let mut note = before.clone();
         let patch = &request["patch"];
-        if let Some(theme) = patch.get("theme") {
-            if !matches!(
-                theme.as_str(),
-                Some("paper" | "cream" | "mint" | "rose" | "sky" | "grape" | "ink" | "custom")
-            ) {
-                return Err("Invalid theme".into());
-            }
-            note["theme"] = theme.clone();
-        }
-        if let Some(color) = patch.get("customColor") {
-            let text = color.as_str().ok_or("Invalid color")?;
-            if text.len() != 7
-                || !text.starts_with('#')
-                || !text[1..].chars().all(|c| c.is_ascii_hexdigit())
+        // Tag-only edits normally commute with body saves. AI proposals also depend on the
+        // exact body, owner and tag list that were previewed.
+        if let Some(expected) = request.get("expectedTags") {
+            if request["expectedRevision"] != before["revision"]
+                || expected != &before["tags"]
+                || !owns_editor(&before, id, request["owner"].as_str().unwrap_or(""))
             {
-                return Err("Invalid color".into());
+                return Err("VERSION_CONFLICT: 便签或标签已更改".into());
             }
-            note["customColor"] = color.clone();
+        }
+        validate_colors(patch)?;
+        for key in ["theme", "customColor"] {
+            if let Some(value) = patch.get(key) { note[key] = value.clone(); }
         }
         if let Some(opacity) = patch.get("opacity") {
             if !opacity.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)) {
@@ -368,6 +423,7 @@ pub fn mutate(file: &mut Value, request: &Value) -> Result<Value, String> {
         return Ok(Value::Null);
     }
     let mut note = before.clone();
+    let mut task_undo = false;
     match op {
         "window" => {
             if before["lifecycle"] != "active" {
@@ -384,40 +440,23 @@ pub fn mutate(file: &mut Value, request: &Value) -> Result<Value, String> {
             return Ok(note);
         }
         "toggleTask" => {
-            if !matches!(request["owner"].as_str(), Some("main" | "preview-shared")) {
+            if request["source"] == "agent" {
+                if request["access"]["enabled"] != true || request["access"]["write"] != true {
+                    return Err("READ_ONLY".into());
+                }
+            } else if !matches!(request["owner"].as_str(), Some("main" | "preview-shared")) {
                 return Err("只能从待办汇总或便签预览勾选".into());
             }
-            if before["lifecycle"] != "active" {
-                return Err("便签已移出普通列表，请先恢复".into());
-            }
-            let content = before["content"].as_str().ok_or("Invalid content")?;
-            let target = &request["task"];
-            let item = crate::journal::checklist_items(content)
-                .find(|item| Some(item.line as u64) == target["lineIndex"].as_u64())
-                .filter(|item| Some(item.text) == target["text"].as_str() && Some(item.checked) == target["checked"].as_bool())
-                .ok_or("TASK_CHANGED: 待办已更新")?;
-            let mut content = content.to_owned();
-            content.replace_range(item.mark_offset..item.mark_offset + 1, if item.checked { " " } else { "x" });
-            note["content"] = json!(content);
-            note["editedAt"] = json!(now());
+            toggle_mark(&mut note, &request["task"], None)?;
         }
         "save" => {
             if before["lifecycle"] != "active" {
                 return Err("便签不在普通列表，草稿未覆盖".into());
             }
             if let Some(owner) = request["owner"].as_str() {
-                // A desktop note edits in its own window only while expanded. As a
-                // capsule or edge tab it is just an entry point; the center owns edits.
-                let expected = if before["placement"] == "desktop"
-                    && before["window"]["collapsed"] != json!(true)
-                {
-                    format!("note-{id}")
-                } else {
-                    "main".into()
-                };
                 if (request["patch"].get("content").is_some()
                     || request["patch"].get("title").is_some())
-                    && owner != expected
+                    && !owns_editor(&before, id, owner)
                 {
                     return Err("EDITOR_MOVED: 编辑位置已改变，草稿未覆盖".into());
                 }
@@ -496,17 +535,26 @@ pub fn mutate(file: &mut Value, request: &Value) -> Result<Value, String> {
                 .iter()
                 .find(|h| h["at"].as_u64() == Some(index) && h["note"]["id"] == id)
                 .ok_or("恢复版本不存在")?;
-            note = old["note"].clone();
-            if old["op"] == "create" {
-                note["lifecycle"] = json!("trash");
+            if old["op"] == "toggleTask" {
+                let body = old["note"]["content"].as_str().ok_or("Invalid content")?;
+                let item = crate::journal::checklist_items(body)
+                    .find(|item| Some(item.line as u64) == old["task"]["lineIndex"].as_u64())
+                    .ok_or("TASK_CHANGED: 原待办不存在")?;
+                toggle_mark(&mut note, &old["task"], Some(&body[item.mark_offset..item.mark_offset+1]))?;
+                task_undo = true;
+            } else {
+                note = old["note"].clone();
+                if old["op"] == "create" {
+                    note["lifecycle"] = json!("trash");
+                }
+                note["placement"] = json!("center");
+                note["reminder"] = Value::Null;
+                note["window"]["edge"] = Value::Null;
             }
-            note["placement"] = json!("center");
-            note["reminder"] = Value::Null;
-            note["window"]["edge"] = Value::Null;
         }
         _ => return Err(format!("Unknown operation: {op}")),
     }
-    if matches!(op, "archive" | "trash" | "undo") || request["source"] == "agent" {
+    if !task_undo && (matches!(op, "archive" | "trash" | "undo") || request["source"] == "agent") {
         let history = file["history"].as_array_mut().unwrap();
         let at = history
             .last()
@@ -514,7 +562,9 @@ pub fn mutate(file: &mut Value, request: &Value) -> Result<Value, String> {
             .unwrap_or(0)
             .saturating_add(1)
             .max(now());
-        history.push(json!({"at":at,"op":op,"source":request["source"],"client":request["client"],"note":before}));
+        let mut entry = json!({"at":at,"op":op,"source":request["source"],"client":request["client"],"note":before});
+        if op == "toggleTask" { entry["task"] = request["task"].clone(); }
+        history.push(entry);
         if history.len() > 100 {
             history.remove(0);
         }
@@ -615,6 +665,9 @@ pub fn empty_expired_trash(app: &AppHandle) -> Result<(), String> {
 
 fn check_draft(request: &Value, state: &Drafts) -> Result<(), String> {
     let agent = request["source"] == "agent";
+    if agent && request["op"] == "appearance" {
+        return crate::integration_tools::validate_meta(&request["patch"]);
+    }
     let protected = matches!(request["op"].as_str(),
         Some("toggleTask" | "archive" | "trash" | "restore" | "undo" | "revert" | "center" | "desktop"));
     if agent || (request["source"] == "ui" && protected) {
@@ -893,6 +946,24 @@ mod tests {
         assert!(mutate(&mut f,&json!({"id":"a","op":"appearance","patch":{"starredAt":"yes"}})).is_err());
     }
     #[test]
+    fn suggested_tags_require_the_previewed_tags_revision_and_owner() {
+        let mut f = file();
+        f["notes"]["a"]["tags"] = json!(["工作"]);
+        let request = json!({"id":"a","op":"appearance","owner":"note-a","expectedRevision":1,
+            "expectedTags":["工作"],"patch":{"tags":["工作","会议"]}});
+        for (key, value) in [("owner", json!("main")), ("expectedRevision", json!(2)), ("expectedTags", json!([]))] {
+            let mut stale = request.clone();
+            stale[key] = value;
+            assert!(mutate(&mut f, &stale).unwrap_err().starts_with("VERSION_CONFLICT"));
+            assert_eq!(f["notes"]["a"]["tags"], json!(["工作"]));
+        }
+        let result = mutate(&mut f, &request).unwrap();
+        assert_eq!(result["tags"], json!(["工作","会议"]));
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["content"], "草稿");
+        assert!(mutate(&mut f, &request).is_err());
+    }
+    #[test]
     fn revert_restores_text_and_needs_an_active_note() {
         let mut f = file();
         mutate(&mut f,&json!({"id":"a","op":"revert","expectedRevision":1,"version":{"title":"早","content":"旧正文"}})).unwrap();
@@ -1026,6 +1097,69 @@ mod tests {
         let original = f.clone();
         assert!(mutate(&mut f, &req).is_err());
         assert_eq!(f, original);
+    }
+
+    #[test]
+    fn agent_toggle_and_undo_preserve_desktop_reminder_and_other_edits() {
+        let mut f = file();
+        let body = "题目📌\r\n- [X] 会议\r\n另一行";
+        let reminder = json!({"at":888,"state":"pending"});
+        f["notes"]["a"]["content"] = json!(body);
+        f["notes"]["a"]["reminder"] = reminder.clone();
+        f["notes"]["a"]["window"]["edge"] = json!("left");
+        let mut req = json!({"op":"toggleTask","source":"agent","client":"Agent","id":"a","expectedRevision":1,
+            "task":{"lineIndex":1,"text":"会议","checked":true}});
+        assert!(mutate(&mut f,&req).is_err());
+        req["access"] = json!({"enabled":true,"write":true,"scope":"active"});
+        let drafts = Drafts::default();
+        drafts.0.lock().unwrap().insert("a".into(),"note-a".into());
+        assert!(check_draft(&req,&drafts).unwrap_err().starts_with("EDITOR_BUSY"));
+        drafts.0.lock().unwrap().clear();
+        check_draft(&req,&drafts).unwrap();
+        let changed = mutate(&mut f,&req).unwrap();
+        assert_eq!(changed["content"],body.replace("[X]","[ ]"));
+        assert_eq!(changed["revision"],2);
+        assert!(mutate(&mut f,&req).unwrap_err().starts_with("VERSION_CONFLICT"));
+        assert_eq!(f["history"][0]["op"],"toggleTask");
+        let undo = json!({"op":"undo","id":"a","expectedRevision":3,"historyId":f["history"][0]["at"]});
+        mutate(&mut f,&json!({"op":"save","id":"a","expectedRevision":2,"patch":{
+            "content":body.replace("[X]","[ ]").replace("另一行","已编辑"),"title":"新标题"}})).unwrap();
+        let restored = mutate(&mut f,&undo).unwrap();
+        assert_eq!(restored["content"],body.replace("另一行","已编辑"));
+        assert_eq!(restored["title"],"新标题");
+        assert_eq!(restored["revision"],4);
+        assert_eq!(restored["placement"],"desktop");
+        assert_eq!(restored["reminder"],reminder);
+        assert_eq!(restored["window"]["edge"],"left");
+        let mut repeated = undo;
+        repeated["expectedRevision"] = json!(4);
+        assert!(mutate(&mut f,&repeated).unwrap_err().starts_with("TASK_CHANGED"));
+    }
+
+    #[test]
+    fn metadata_during_draft_preserves_body_and_revokes_tag_scope() {
+        let mut f = file();
+        f["notes"]["a"]["tags"] = json!(["shared"]);
+        f["notes"]["a"]["editedAt"] = json!(123);
+        let drafts = Drafts::default();
+        drafts.0.lock().unwrap().insert("a".into(),"main".into());
+        let mut req = json!({"id":"a","op":"appearance","source":"agent",
+            "access":{"enabled":true,"write":true,"scope":"selected","tags":["shared"]},
+            "patch":{"starredAt":55,"tags":["local"],"customColor":"#123456","theme":"custom"}});
+        check_draft(&req,&drafts).unwrap();
+        let changed = mutate(&mut f,&req).unwrap();
+        assert_eq!(changed["content"],"草稿");
+        assert_eq!(changed["revision"],1);
+        assert_eq!(changed["editedAt"],123);
+        assert_eq!(changed["starredAt"],55);
+        assert_eq!(changed["tags"],json!(["local"]));
+        assert_eq!(mutate(&mut f,&req).unwrap_err(),"NOT_FOUND_OR_OUT_OF_SCOPE");
+        for patch in [json!({}),json!({"title":"bad"}),json!({"opacity":0.2}),json!({"theme":"bad"})] {
+            req["patch"] = patch;
+            assert!(check_draft(&req,&drafts).is_err());
+        }
+        let saved = mutate(&mut f,&json!({"id":"a","op":"save","expectedRevision":1,"patch":{"content":"new"}})).unwrap();
+        assert_eq!(saved["tags"],json!(["local"]));
     }
 
     #[test]

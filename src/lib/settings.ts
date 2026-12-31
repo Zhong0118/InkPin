@@ -1,5 +1,7 @@
 import { browser } from "$app/environment";
 import { invoke } from "@tauri-apps/api/core";
+import { defaultEditorShortcuts, formatShortcutKey, normalizeEditorShortcuts, type EditorShortcutConfig } from "./editorShortcuts";
+export { shortcutKeyFromEvent, type EditorShortcutAction, type EditorShortcutConfig } from "./editorShortcuts";
 
 export type NoteTheme = "paper" | "cream" | "mint" | "rose" | "sky" | "grape" | "ink" | "custom";
 
@@ -22,6 +24,7 @@ export const trashDayOptions: TrashDays[] = [30, 60, 90, 0];
 export type AppSettings = {
   autoStart: boolean;
   shortcuts: ShortcutConfig;
+  editorShortcuts: EditorShortcutConfig;
   appearance: AppearanceSettings;
   behavior: BehaviorSettings;
   /** Days a note stays in the trash before it is deleted for good; 0 keeps it. */
@@ -57,6 +60,7 @@ export const defaultBehavior: BehaviorSettings = { edgeSnap: true, hoverPreview:
 export const defaultSettings: AppSettings = {
   autoStart: false,
   shortcuts: { ...platformDefaultShortcuts() },
+  editorShortcuts: { ...defaultEditorShortcuts },
   appearance: { ...defaultAppearance },
   behavior: { ...defaultBehavior },
   trashDays: 30,
@@ -121,6 +125,7 @@ function normalizeSettings(settings: Partial<AppSettings>) {
     ...createDefaultSettings(),
     ...settings,
     shortcuts,
+    editorShortcuts: normalizeEditorShortcuts(settings.editorShortcuts, shortcuts),
     appearance: normalizeAppearance(settings.appearance),
     behavior: { ...defaultBehavior, ...pickBooleans(settings.behavior, defaultBehavior) },
     trashDays: trashDayOptions.includes(settings.trashDays as TrashDays) ? settings.trashDays as TrashDays : defaultSettings.trashDays,
@@ -162,6 +167,7 @@ export function createDefaultSettings(): AppSettings {
     appearance: { ...defaultAppearance },
     behavior: { ...defaultBehavior },
     shortcuts: { ...platformDefaultShortcuts() },
+    editorShortcuts: { ...defaultEditorShortcuts },
     defaultNote: { ...defaultSettings.defaultNote },
   };
 }
@@ -173,13 +179,6 @@ export function platformDefaultShortcuts() {
 export function isMacPlatform() {
   if (!browser) return false;
   return /Mac|iPhone|iPad|iPod/.test(navigator.platform);
-}
-
-export function shortcutKeyFromEvent(event: Pick<KeyboardEvent, "key" | "code">) {
-  // Native global shortcuts use physical keys, even when Option produces a dead key.
-  if (/^(Key[A-Z]|Digit[0-9])$/.test(event.code)) return formatShortcutKey(event.code);
-  if (["Dead", "Process", "Unidentified"].includes(event.key)) return "";
-  return formatShortcutKey(event.key);
 }
 
 export function normalizeShortcut(value: string) {
@@ -259,19 +258,4 @@ function addModifier(modifiers: string[], modifier: string) {
 
 function altModifierName() {
   return isMacPlatform() ? "Option" : "Alt";
-}
-
-function formatShortcutKey(key: string) {
-  const aliases: Record<string, string> = {
-    " ": "Space",
-    ARROWUP: "ArrowUp",
-    ARROWDOWN: "ArrowDown",
-    ARROWLEFT: "ArrowLeft",
-    ARROWRIGHT: "ArrowRight",
-    ESC: "Escape",
-  };
-  const upper = key.toUpperCase();
-  if (/^KEY[A-Z]$/.test(upper)) return upper.slice(3);
-  if (/^DIGIT[0-9]$/.test(upper)) return upper.slice(5);
-  return aliases[upper] ?? (key.length === 1 ? upper : key);
 }

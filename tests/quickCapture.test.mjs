@@ -75,3 +75,51 @@ test('supports [] checklist shorthand, @clock times, and preserves hex colors an
   assert.equal(heading.reminderAt, new Date(2026, 4, 11, 10, 0, 0).getTime());
   assert.equal(heading.reminderLabel, '明天 10:00');
 });
+
+test('local calendar reminders use the longest complete clock and roll across months and years', () => {
+  const now = new Date(2026, 11, 31, 17, 30).getTime();
+  for (const [token, day, hour, minute = 0] of [
+    ['明天9点', 1, 9], ['明天9:00', 1, 9], ['明天  9点半', 1, 9, 30],
+    ['后天下午3点', 2, 15], ['后天 晚上8点15分', 2, 20, 15], ['周五18:00', 1, 18],
+    ['今晚8点', 0, 20], ['tomorrow 9am', 1, 9], ['FRIDAY 6pm', 1, 18],
+    ['tonight 8pm', 0, 20], ['tomorrow 12:30 am', 1, 0, 30], ['tomorrow 12pm', 1, 12],
+    ['Thursday 5pm', 7, 17], ['星期四18:00', 0, 18], ['周日 9:15', 3, 9, 15],
+    ['2h', 0, 19, 30], ['18:00', 0, 18],
+  ]) {
+    const result = parseQuickCapture(`call @${token} #work  \r\n`, now);
+    assert.equal(result.reminderAt, new Date(2026, 11, 31 + day, hour, minute).getTime(), token);
+    assert.equal(result.content, 'call  \r\n', token);
+    assert.deepEqual([...result.tags], ['work']);
+  }
+});
+
+test('invalid or partially valid time tokens remain literal', () => {
+  for (const token of ['明天25点', '明天 -1点', '明天 25:00', 'tomorrow 13pm', 'tomorrow 0am', '今晚8点60分',
+    'Friday 6pmx', 'tomorrow    9am', '周八18:00', '后天下午14点', '明天9点半钟', '明天 9:0', '30mXYZ', '24:00']) {
+    const raw = `提醒 @${token}  `;
+    const parsed = parseQuickCapture(raw);
+    assert.equal(parsed.reminderAt, null, token);
+    assert.equal(parsed.content, raw);
+  }
+});
+
+test('natural times leave code, email, declined tokens, subsequent reminders and whitespace intact', () => {
+  const raw = 'x@Friday 6pm  `@明天9点`\r\n\r\n    @tomorrow 9am\r\n\r\n正文  @tomorrow 9am\t@今晚8点  ';
+  assert.equal(parseQuickCapture(raw, Date.now(), [], true).content, raw);
+  assert.equal(parseQuickCapture(raw).content, raw.replace('正文  @tomorrow 9am', '正文 '));
+});
+
+test('spring-forward gap is rejected and the next calendar morning remains at 9', () => {
+  const old = process.env.TZ;
+  try {
+    process.env.TZ = 'America/New_York';
+    const now = new Date(2026, 2, 7, 12).getTime();
+    const gap = parseQuickCapture('test @tomorrow 2:30am', now);
+    assert.equal(gap.reminderAt, null);
+    assert.equal(gap.content, 'test @tomorrow 2:30am');
+    assert.equal(parseQuickCapture('@明天9点', now).reminderAt, new Date(2026, 2, 8, 9).getTime());
+  } finally {
+    if (old === undefined) delete process.env.TZ;
+    else process.env.TZ = old;
+  }
+});

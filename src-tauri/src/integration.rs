@@ -1,11 +1,48 @@
 use crate::{atomic_write, data_file, notes, read_optional, NotesFileLock};
+use crate::{integration_tools as query, CenterSelection, ShownDesktopNotes};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
-pub struct Integration(pub Mutex<Value>);
+struct Integration(Mutex<Live>);
+
+#[derive(Default)]
+struct Live {
+    last_connected_at: Option<u64>,
+    last_client: String,
+    pending: Vec<Value>,
+}
+
+fn proposed_bytes(item: &Value) -> usize {
+    ["title", "content"].iter().filter_map(|k| item["patch"][k].as_str()).map(str::len).sum()
+}
+
+impl Live {
+    fn enqueue(&mut self, mut item: Value) -> Result<Value, String> {
+        if self.pending.len() >= 16
+            || self.pending.iter().map(proposed_bytes).sum::<usize>() + proposed_bytes(&item) > 4 * 1024 * 1024 {
+            return Err("REVIEW_QUEUE_FULL: 请先处理已有请求或减小提案".into());
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        item["reviewId"] = json!(id);
+        item.as_object_mut().unwrap().remove("access");
+        self.pending.push(item);
+        Ok(json!({"pending":true,"reviewId":id,"message":"请在便签或设置 → 集成中预览并确认覆盖"}))
+    }
+
+    fn index(&self, id: &str) -> Result<usize, String> {
+        self.pending.iter().position(|p| p["reviewId"] == id).ok_or_else(|| "覆盖请求已失效".into())
+    }
+
+    fn review(&mut self, id: &str, accept: bool, apply: impl FnOnce(Value) -> Result<(), String>) -> Result<(), String> {
+        let index = self.index(id)?;
+        if accept { apply(self.pending[index].clone())?; }
+        self.pending.remove(index);
+        Ok(())
+    }
+}
 
 fn config(app: &AppHandle) -> Result<Value, String> {
     let raw = read_optional(data_file(app, "integration.json")?)?;
@@ -27,7 +64,7 @@ pub(crate) fn in_scope(settings: &Value, note: &Value) -> bool {
     }
 }
 
-fn tool(app: &AppHandle, request: &Value, settings: &Value, live: &mut Value) -> Result<Value, String> {
+fn tool(app: &AppHandle, request: &Value, settings: &Value, live: &mut Live) -> Result<Value, String> {
     if settings["enabled"] != true {
         return Err("INTEGRATION_DISABLED: 请在 InkPin 设置中启用集成".into());
     }
@@ -37,49 +74,18 @@ fn tool(app: &AppHandle, request: &Value, settings: &Value, live: &mut Value) ->
     let guard = state.0.lock().map_err(|_| "Cannot lock notes")?;
     let file = notes::load(app)?;
     let allowed = |n: &Value| in_scope(settings,n);
-    let client = live["lastClient"].clone();
-    if name == "search_notes" {
-        let query = args["query"].as_str().unwrap_or("").to_lowercase();
-        let results: Vec<_> = file["notes"]
-            .as_object()
-            .unwrap()
-            .values()
-            .filter(|n| {
-                if !allowed(n) {
-                    return false;
-                }
-                let tags = n["tags"]
-                    .as_array()
-                    .map(|list| {
-                        list.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "{}\n{}\n{}",
-                    n["title"].as_str().unwrap_or(""),
-                    n["content"].as_str().unwrap_or(""),
-                    tags
-                )
-                .to_lowercase()
-                .contains(&query)
-            })
-            .take(100)
-            .map(|n| {
-                json!({
-                    "id": n["id"],
-                    "title": n["title"],
-                    "revision": n["revision"],
-                    "lifecycle": n["lifecycle"],
-                    "placement": n["placement"],
-                    "tags": n["tags"],
-                    "starredAt": n["starredAt"]
-                })
-            })
-            .collect();
-        return Ok(json!(results));
+    let client = &live.last_client;
+    let visible = file["notes"].as_object().unwrap().values().filter(|n| allowed(n));
+    match name {
+        "list_notes" | "search_notes" => return query::list_notes(visible, args, name == "search_notes"),
+        "list_tasks" => return query::list_tasks(visible, args),
+        "get_active_context" => {
+            if !args.as_object().is_some_and(|a| a.is_empty()) { return Err("Expected no arguments".into()); }
+            let selected = app.state::<CenterSelection>().0.lock().map_err(|_| "Cannot lock selection")?.clone();
+            let shown = app.state::<ShownDesktopNotes>().0.lock().map_err(|_| "Cannot lock desktop")?.clone();
+            return Ok(query::active_context(visible, selected.as_deref(), &shown));
+        }
+        _ => {}
     }
     if name == "create_note" {
         drop(guard);
@@ -170,7 +176,9 @@ fn tool(app: &AppHandle, request: &Value, settings: &Value, live: &mut Value) ->
         return Ok(json!({"id":id,"requested":true}));
     }
     let op = match name {
-        "update_note" | "append_note" => "save",
+        "update_note" | "append_note" | "replace_in_note" => "save",
+        "toggle_task" => "toggleTask",
+        "update_note_meta" => "appearance",
         "archive_note" => "archive",
         "trash_note" => "trash",
         "restore_note" => "restore",
@@ -179,36 +187,15 @@ fn tool(app: &AppHandle, request: &Value, settings: &Value, live: &mut Value) ->
     };
     let mut mutation =
         json!({"id":id,"op":op,"source":"agent","client":client,"access":settings,"expectedRevision":args["expectedRevision"]});
+    if op == "toggleTask" { mutation["task"] = query::task(args)?; }
+    if op == "appearance" { mutation["patch"] = query::meta(args, notes::now())?; }
     if op == "save" {
-        let mut patch = json!({});
-        if name == "append_note" {
-            patch["content"] = json!(format!(
-                "{}{}",
-                note["content"].as_str().unwrap_or(""),
-                args["content"].as_str().ok_or("content must be a string")?
-            ));
-        } else {
-            for key in ["title", "content"] {
-                if let Some(value) = args.get(key) {
-                    if !value.is_string() {
-                        return Err("title/content must be strings".into());
-                    }
-                    patch[key] = value.clone();
-                }
-            }
-        }
-        mutation["patch"] = patch;
-        if name == "update_note" {
-            if !args["expectedRevision"].is_u64() || args["expectedRevision"] != note["revision"] {
-                return Err("VERSION_CONFLICT: 请重新读取版本".into());
-            }
-            if mutation["patch"].as_object().is_none_or(|p| p.is_empty()) { return Err("Missing title/content".into()); }
+        mutation["patch"] = query::save_patch(name, &note, args)?;
+        if name != "append_note" {
             if app.state::<notes::Drafts>().0.lock().map_err(|_| "Cannot lock drafts")?.contains_key(id) { return Err("EDITOR_BUSY: 有未保存草稿".into()); }
-            if !live["pending"].is_null() { return Err("REVIEW_PENDING: 已有待审核的覆盖请求".into()); }
-            mutation["reviewId"] = json!(uuid::Uuid::new_v4().to_string());
-            live["pending"] = mutation;
+            let result = live.enqueue(mutation)?;
             let _ = app.emit("integration-pending", ());
-            return Ok(json!({"pending":true,"message":"请在设置 → 集成中预览并确认覆盖"}));
+            return Ok(result);
         }
     }
     if op == "reminder" {
@@ -224,19 +211,39 @@ fn tool(app: &AppHandle, request: &Value, settings: &Value, live: &mut Value) ->
 
 #[tauri::command]
 pub fn integration_status(app: AppHandle) -> Result<Value, String> {
+    let state = app.state::<Integration>();
+    let live = state.0.lock().map_err(|_| "Cannot lock integration")?;
     let mut settings = config(&app)?;
-    let live = app
-        .state::<Integration>()
-        .0
-        .lock()
-        .map_err(|_| "Cannot lock integration")?
-        .clone();
     settings["connectionFile"] = json!(data_file(&app, "mcp-connection.json")?.to_string_lossy());
-    settings["lastConnectedAt"] = live["lastConnectedAt"].clone();
-    settings["lastClient"] = live["lastClient"].clone();
-    settings["pending"] = live["pending"].clone();
-    settings["listening"] = live["listening"].clone();
+    settings["lastConnectedAt"] = json!(live.last_connected_at);
+    settings["lastClient"] = json!(live.last_client);
+    settings["listening"] = json!(true);
     Ok(settings)
+}
+
+#[tauri::command]
+pub fn integration_pending(app: AppHandle) -> Result<Value, String> {
+    let state = app.state::<Integration>();
+    let live = state.0.lock().map_err(|_| "Cannot lock integration")?;
+    Ok(Value::Array(live.pending.iter().map(|p| json!({
+        "reviewId":p["reviewId"],"id":p["id"],"client":p["client"],"expectedRevision":p["expectedRevision"]
+    })).collect()))
+}
+
+#[tauri::command]
+pub fn integration_proposal(app: AppHandle, review_id: String) -> Result<Value, String> {
+    let state = app.state::<Integration>();
+    let live = state.0.lock().map_err(|_| "Cannot lock integration")?;
+    let p = &live.pending[live.index(&review_id)?];
+    let lock = app.state::<NotesFileLock>();
+    let _guard = lock.0.lock().map_err(|_| "Cannot lock notes")?;
+    let file = notes::load(&app)?;
+    let current = file["notes"].get(p["id"].as_str().ok_or("Missing note id")?).map(|n| {
+        let mut snapshot = json!({"title":n["title"],"revision":n["revision"]});
+        if p["patch"].get("content").is_some() { snapshot["content"] = n["content"].clone(); }
+        snapshot
+    });
+    Ok(json!({"reviewId":review_id,"patch":p["patch"],"current":current}))
 }
 
 /// What the "connect an agent" panel needs: where the adapter and Node live, and which
@@ -356,7 +363,8 @@ pub fn integration_configure(
         data_file(&app, "integration.json")?,
         json!({"enabled":enabled,"write":enabled && write,"scope":scope,"noteIds":note_ids.unwrap_or_default(),"tags":tags.unwrap_or_default()}).to_string(),
     )?;
-    live["pending"] = Value::Null;
+    live.pending.clear();
+    let _ = app.emit("integration-pending", ());
     Ok(())
 }
 
@@ -364,19 +372,14 @@ pub fn integration_configure(
 pub fn integration_review(app: AppHandle, review_id: String, accept: bool) -> Result<(), String> {
     let state = app.state::<Integration>();
     let mut live = state.0.lock().map_err(|_| "Cannot lock integration")?;
-    if live["pending"]["reviewId"] != review_id { return Err("覆盖请求已失效".into()); }
-    if accept {
-        let mutation = &live["pending"];
+    live.review(&review_id, accept, |mut mutation| {
         let settings = config(&app)?;
-        let lock = app.state::<NotesFileLock>();
-        let guard = lock.0.lock().map_err(|_| "Cannot lock notes")?;
-        let file = notes::load(&app)?;
-        let note = &file["notes"][mutation["id"].as_str().ok_or("Missing id")?];
-        if settings["enabled"] != true || settings["write"] != true || note.is_null() || !in_scope(&settings,note) { return Err("NOT_FOUND_OR_OUT_OF_SCOPE".into()); }
-        drop(guard);
-        notes::operation(&app, mutation.clone())?;
-    }
-    live["pending"] = Value::Null;
+        if settings["enabled"] != true || settings["write"] != true { return Err("READ_ONLY".into()); }
+        // Re-check the current scope, draft and revision inside the notes transaction.
+        mutation["access"] = settings;
+        notes::operation(&app, mutation).map(|_| ())
+    })?;
+    let _ = app.emit("integration-pending", ());
     Ok(())
 }
 
@@ -395,9 +398,7 @@ pub fn start(app: AppHandle) -> Result<(), String> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
     }
-    app.manage(Integration(Mutex::new(
-        json!({"listening":true,"lastConnectedAt":null}),
-    )));
+    app.manage(Integration(Mutex::new(Live::default())));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -418,8 +419,11 @@ pub fn start(app: AppHandle) -> Result<(), String> {
                 }
                 let state = app.state::<Integration>();
                 let mut live = state.0.lock().map_err(|_| "Cannot lock integration")?;
-                live["lastConnectedAt"] = json!(notes::now());
-                live["lastClient"] = json!(request["client"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(80).collect::<String>());
+                live.last_connected_at = Some(notes::now());
+                live.last_client = request["client"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(80).collect();
+                let _ = app.emit_to("main", "integration-connected", json!({
+                    "lastClient":live.last_client,"lastConnectedAt":live.last_connected_at
+                }));
                 tool(&app, &request, &config(&app)?, &mut live)
             })();
             let reply = match result {
@@ -430,4 +434,48 @@ pub fn start(app: AppHandle) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_is_bounded_by_count_and_preserves_conflicted_items() {
+        let mut live = Live::default();
+        let item = json!({"id":"a","patch":{"content":"正文"},"access":{"scope":"all"}});
+        let first = live.enqueue(item.clone()).unwrap();
+        assert_eq!(first["pending"], true);
+        let id = first["reviewId"].as_str().unwrap();
+        for _ in 1..16 {
+            assert_ne!(live.enqueue(item.clone()).unwrap()["reviewId"], id);
+        }
+        assert!(live.enqueue(item.clone()).unwrap_err().starts_with("REVIEW_QUEUE_FULL"));
+        for reason in ["READ_ONLY", "VERSION_CONFLICT", "EDITOR_BUSY", "NOT_FOUND_OR_OUT_OF_SCOPE"] {
+            assert_eq!(live.review(id, true, |_| Err(reason.into())).unwrap_err(), reason);
+            assert_eq!(live.pending.len(), 16);
+            assert_eq!(live.pending[0]["patch"], item["patch"]);
+        }
+        live.review(id, false, |_| panic!("reject cannot apply")).unwrap();
+        assert!(live.index(id).is_err());
+        let next = live.enqueue(item.clone()).unwrap();
+        live.review(next["reviewId"].as_str().unwrap(), true, |p| {
+            assert!(p.get("access").is_none());
+            assert_eq!(p["patch"], item["patch"]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(live.pending.len(), 15);
+    }
+
+    #[test]
+    fn review_capacity_counts_title_and_content_as_utf8_bytes() {
+        let mut live = Live::default();
+        let big = json!({"patch":{"content":"📝".repeat(1024 * 1024 - 1)}});
+        live.enqueue(big).unwrap();
+        let last = live.enqueue(json!({"patch":{"title":"汉","content":"a"}})).unwrap();
+        assert!(live.enqueue(json!({"patch":{"title":"!"}})).unwrap_err().starts_with("REVIEW_QUEUE_FULL"));
+        assert_eq!(live.pending.len(), 2);
+        live.review(last["reviewId"].as_str().unwrap(), false, |_| unreachable!()).unwrap();
+        live.enqueue(json!({"patch":{"title":"abcd"}})).unwrap();
+    }
 }

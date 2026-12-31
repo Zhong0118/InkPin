@@ -1,13 +1,18 @@
 <script lang="ts">
   import { browser } from "$app/environment";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
   import { invoke } from "@tauri-apps/api/core";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { isNativeApp } from "$lib/settings";
+  import { isNativeApp, shortcutLabel } from "$lib/settings";
+  import { createEditorShortcutLookup, defaultEditorShortcuts, type EditorShortcutConfig } from "$lib/editorShortcuts";
+  import { filterSlashCommands, slashTrigger, type SlashCommand, type SlashTrigger } from "$lib/slashCommands";
+  import type { AIMenu } from "$lib/inlineAI";
+  import { singleUrl } from "$lib/sourceMarkdown";
+  import type { EditorView } from "@milkdown/kit/prose/view";
   import SourceEditor from "./SourceEditor.svelte";
   import FindBar from "./FindBar.svelte";
-  import { ListTodo, Plus, Bell, CheckCheck, X, Copy, Check, Archive, ArrowDownToLine, Heading2, Quote, Code2, Minus, ImagePlus } from 'lucide-svelte';
+  import { Sparkles, ListTodo, Plus, Bell, CheckCheck, X, Copy, Check, Archive, ArrowDownToLine, Heading1, Heading2, Heading3, Quote, Code2, Minus, ImagePlus, List, ListOrdered, Table2, CalendarDays, Clock } from 'lucide-svelte';
   import { checklistProgress } from '$lib/checklist';
   import { sinkCompleted } from '$lib/sinkCompleted';
   import { perfCount, perfTime } from '$lib/perf';
@@ -20,7 +25,9 @@
     onChange: (value: string) => void;
     initialPosition?: {from:number;to:number;scroll:number};
     readonly?: boolean;
+    editorShortcuts?: EditorShortcutConfig;
     autoFocus?: boolean;
+    ai?: AIMenu;
     onReminder?: () => void;
     onArchive?: () => void;
     /** Called synchronously on every document change, before the text is serialized. */
@@ -29,7 +36,7 @@
     onSettled?: () => void;
   };
 
-  let { value, onChange, initialPosition, readonly = false, autoFocus = false, onReminder, onArchive, onEdit, onSettled }: Props = $props();
+  let { value, onChange, initialPosition, readonly = false, editorShortcuts = defaultEditorShortcuts, autoFocus = false, ai, onReminder, onArchive, onEdit, onSettled }: Props = $props();
   let taskInput = $state('');
   let showTaskInput = $state(false);
   let taskField = $state<HTMLInputElement>();
@@ -42,6 +49,17 @@
   let updateTimer: ReturnType<typeof setTimeout>;
   let editorInstance: any;
   let editorViewCtxRef: any;
+  let parseMarkdown: (markdown: string) => import("@milkdown/kit/prose/model").Node;
+  let fallback = $state<SourceEditor>();
+
+  export function applyAI(next: string) {
+    if (failed) return fallback?.applyAI(next) ?? false;
+    if (!viewRef || viewRef.composing || disposed || readonly) return false;
+    viewRef.dispatch(commands.replaceBody(viewRef.state, parseMarkdown(next)));
+    flush();
+    viewRef.focus();
+    return true;
+  }
   let serializerCtxRef: any;
   let textSelectionRef: any;
   let imagePicker = $state<HTMLInputElement>();
@@ -211,15 +229,94 @@
       }
     }
   }
-  function taskKey(event: KeyboardEvent) {
-    if(readonly || event.isComposing || !(event.metaKey||event.ctrlKey) || !event.shiftKey || event.key!=='Enter' || !editorInstance) return;
-    editorInstance.action((ctx:any)=>{
-      const view=ctx.get(editorViewCtxRef); const from=view.state.selection.$from;
-      for(let depth=from.depth;depth>0;depth--){const node=from.node(depth);
-        if(node.type.name==='list_item'&&node.attrs.checked!=null){event.preventDefault();const pos=from.before(depth);view.dispatch(view.state.tr.setNodeMarkup(pos,undefined,{...node.attrs,checked:!node.attrs.checked}));if(!node.attrs.checked)celebrateTick(view,pos);return;}
-      }
-    });
+  const shortcuts = createEditorShortcutLookup();
+  $effect(() => shortcuts.update(editorShortcuts));
+  const slashIcons = {
+    toggleTask: ListTodo, heading1: Heading1, heading2: Heading2, heading3: Heading3,
+    bulletList: List, orderedList: ListOrdered, blockquote: Quote, codeBlock: Code2,
+    table: Table2, hr: Minus, date: CalendarDays, time: Clock, image: ImagePlus,
+  };
+  type MenuCommand = SlashCommand | NonNullable<AIMenu>['items'][number];
+  let slash = $state.raw<{
+    trigger: SlashTrigger; items: MenuCommand[]; left: number; top: number; height: number;
+  } | null>(null);
+  let slashIndex = $state(0);
+  let slashMenu = $state<HTMLDivElement>();
+  let viewRef: EditorView | undefined;
+  let commands: typeof import("$lib/editorCommands");
+  let makeTable: () => import("@milkdown/kit/prose/model").Node;
+
+  $effect(() => {
+    void ai;
+    untrack(() => { if (slash && viewRef) updateSlash(viewRef); });
+  });
+
+  function updateSlash(view: EditorView) {
+    const trigger = !disposed && !view.composing && slashTrigger(view.state, readonly);
+    if (!trigger || !layout || !view.hasFocus()) { slash = null; return; }
+    const items: MenuCommand[] = filterSlashCommands(trigger.query, isNativeApp());
+    const query = trigger.query.toLowerCase();
+    if (ai) items.push(...ai.items.filter(item => item.keywords.includes(query) || item.label.includes(query)));
+    if (!items.length) { slash = null; return; }
+    const caret = view.coordsAtPos(trigger.to);
+    const box = layout.getBoundingClientRect();
+    const below = box.bottom - caret.bottom - 8, above = caret.top - box.top - 8;
+    const desired = Math.min(240, items.length * 30 + 8 + (items.some(item => 'run' in item) ? 42 : 0));
+    const flip = below < desired && above > below;
+    const height = Math.max(0, Math.min(desired, flip ? above : below));
+    const top = flip ? caret.top - box.top - height - 4 : caret.bottom - box.top + 4;
+    const left = Math.max(4, Math.min(caret.left - box.left, box.width - 224 - 4));
+    slashIndex = 0;
+    if (slashMenu) slashMenu.scrollTop = 0;
+    slash = { trigger, items, left, top, height };
   }
+
+  function chooseSlash(item: MenuCommand) {
+    const view = viewRef;
+    if (!slash || !view || view.composing || disposed || readonly) return;
+    if ('run' in item) {
+      if (!ai) return;
+      const { from, to } = slash.trigger;
+      slash = null;
+      view.dispatch(view.state.tr.delete(from, to));
+      item.run();
+      return;
+    }
+    const tr = commands.slashCommand(view.state, slash.trigger, item.id, item.id === 'table' ? makeTable() : undefined);
+    slash = null;
+    if (!tr) return;
+    view.dispatch(tr.scrollIntoView());
+    if (item.id === 'image' && isNativeApp()) imagePicker?.click();
+  }
+
+  function editorKey(view: EditorView, event: KeyboardEvent) {
+    if (disposed || readonly || event.isComposing || event.keyCode === 229 || view.composing) return false;
+    const mod = event.metaKey || event.ctrlKey;
+    if (!mod && !event.altKey) {
+      if (!slash || event.shiftKey) return false;
+      if (event.key === 'Escape') slash = null;
+      else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        const count = slash.items.length;
+        slashIndex = (slashIndex + (event.key === 'ArrowUp' ? -1 : 1) + count) % count;
+        slashMenu?.querySelectorAll('button')[slashIndex]?.scrollIntoView({ block: 'nearest' });
+      } else if (event.key === 'Enter' || event.key === 'Tab') chooseSlash(slash.items[slashIndex]);
+      else return false;
+      return true;
+    }
+    const move = !mod && !event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown');
+    const action = move ? undefined : shortcuts.match(event);
+    if (!action && !move) return false;
+    slash = null;
+    const tr = action ? commands.editorCommand(view.state, action)
+      : commands.moveBlock(view.state, event.key === 'ArrowUp' ? -1 : 1);
+    if (tr) {
+      view.dispatch(tr.scrollIntoView());
+      const pos = tr.getMeta('celebrateTask');
+      if (pos != null) celebrateTick(view, pos);
+    }
+    return true;
+  }
+
   async function addTask() {
     const text=taskInput.trim();if(!text||!editorInstance||readonly||composingTask)return;
     editorInstance.action((ctx:any)=>{
@@ -393,7 +490,7 @@
     } catch {
       return;
     }
-    if (!view?.state) return;
+    if (!view?.state || view.composing) return;
 
     // Walk the document to find the matching list_item node by DOM index
     const liElements = root?.querySelectorAll('li[data-item-type="task"]');
@@ -440,7 +537,7 @@
   }
 
   async function insertImageFile(view: any, file: File) {
-    if (!isNativeApp() || readonly) return;
+    if (!isNativeApp() || readonly || view.composing) return;
     try {
       const buf = await file.arrayBuffer();
       const rel = await invoke<string>('save_note_image', {
@@ -448,7 +545,7 @@
         bytes: Array.from(new Uint8Array(buf)),
       });
       const imageType = view.state.schema.nodes.image;
-      if (disposed || readonly || !imageType) return;
+      if (disposed || readonly || view.composing || !imageType) return;
       const alt = file.name ? file.name.replace(/\.[^.]+$/, '') : '图片';
       const node = imageType.create({ src: rel, alt, title: '' });
       view.dispatch(view.state.tr.replaceSelectionWith(node).scrollIntoView());
@@ -462,10 +559,11 @@
 
     try {
       const [
-        { Editor, rootCtx, defaultValueCtx, editorViewCtx, serializerCtx, editorViewOptionsCtx, remarkStringifyOptionsCtx },
+        { Editor, rootCtx, defaultValueCtx, editorViewCtx, parserCtx, serializerCtx, editorViewOptionsCtx, remarkStringifyOptionsCtx },
         { commonmark },
-        { gfm },
-        { $prose: prosePlugin },
+        { gfm, createTable, wrapInTaskListInputRule },
+        { $prose: prosePlugin, $inputRule: inputRulePlugin },
+        editorCommands,
         { Plugin, TextSelection },
         { history },
       ] = await Promise.all([
@@ -473,13 +571,16 @@
         import("@milkdown/kit/preset/commonmark"),
         import("@milkdown/kit/preset/gfm"),
         import("@milkdown/kit/utils"),
+        import("$lib/editorCommands"),
         import("@milkdown/kit/prose/state"),
         import("@milkdown/plugin-history"),
       ]);
 
       if (disposed || !root) return;
+      commands = editorCommands;
       editorViewCtxRef = editorViewCtx;
       serializerCtxRef = serializerCtx;
+      parseMarkdown = markdown => editorInstance.action((ctx: any) => ctx.get(parserCtx)(markdown));
       textSelectionRef = TextSelection;
 
       const createStart = performance.now();
@@ -487,11 +588,19 @@
         .config((ctx: any) => {
           ctx.set(rootCtx, root);
           ctx.set(defaultValueCtx, value);
-          ctx.update(editorViewOptionsCtx, (options:any)=>({...options,editable:()=>!readonly,attributes:{...options.attributes,spellcheck:'false',autocorrect:'off',autocapitalize:'off'}}));
+          makeTable = () => createTable(ctx, 3, 2);
+          commands.configureEditorKeymaps(ctx);
+          ctx.update(editorViewOptionsCtx, (options: any) => ({
+            ...options, editable: () => !readonly,
+            attributes: { ...options.attributes, spellcheck: 'false', autocorrect: 'off', autocapitalize: 'off' },
+            // Direct view props run before ProseMirror's plugin keymaps.
+            handleKeyDown: editorKey,
+          }));
           ctx.update(remarkStringifyOptionsCtx, (options:any)=>({...options,bullet:'-'}));
         })
         .use(commonmark)
-        .use(gfm)
+        .use(gfm.filter(plugin => plugin !== wrapInTaskListInputRule))
+        .use(inputRulePlugin(() => commands.taskInputRule(() => !disposed && !readonly && !!viewRef && !viewRef.composing)))
         .use(history)
         .use(prosePlugin(() => new Plugin({
           props: {
@@ -515,8 +624,27 @@
                 };
               },
             },
+            handleDOMEvents: {
+              blur: () => { slash = null; return false; },
+              compositionstart: () => { slash = null; return false; },
+              compositionend: view => {
+                requestAnimationFrame(() => { if (!disposed && !readonly && view.hasFocus()) updateSlash(view); });
+                return false;
+              },
+              beforeinput: (view, event) => {
+                // WebKit can apply formatting itself after a shortcut was cleared.
+                if (readonly || view.composing || event.isComposing || !/^format(Bold|Italic|StrikeThrough)$/.test(event.inputType)) return false;
+                event.preventDefault();
+                return true;
+              },
+            },
             handlePaste: (view, event) => {
-              if (readonly || !isNativeApp()) return false;
+              if (disposed || readonly || view.composing) return false;
+              if (!view.state.selection.empty) {
+                const link = commands.pasteLink(view.state, singleUrl(event.clipboardData?.getData('text/plain') ?? ''));
+                if (link) { view.dispatch(link); return true; }
+              }
+              if (!isNativeApp()) return false;
               const files = Array.from(event.clipboardData?.files ?? []).filter(f => f.type.startsWith('image/'));
               if (!files.length) return false;
               event.preventDefault();
@@ -524,7 +652,7 @@
               return true;
             },
             handleDrop: (view, event) => {
-              if (readonly || !isNativeApp()) return false;
+              if (disposed || readonly || view.composing || !isNativeApp()) return false;
               const files = Array.from(event.dataTransfer?.files ?? []).filter(f => f.type.startsWith('image/'));
               if (!files.length) return false;
               event.preventDefault();
@@ -532,18 +660,24 @@
               return true;
             },
           },
-          view: () => ({
-            update: (view, previous) => {
-              if (view.state.doc.eq(previous.doc) || readonly) return;
-              // Mark the draft at once (cheap), so nothing from outside can replace it.
-              onEdit?.();
-              // Serializing the whole document is O(size): do it once typing pauses,
-              // not on every keystroke. Explicit flush() calls still save immediately.
-              clearTimeout(updateTimer);
-              updateTimer = setTimeout(flushWhenIdle, 250);
-            },
-            destroy: () => clearTimeout(updateTimer),
-          }),
+          view: initialView => {
+            viewRef = initialView;
+            return {
+              update: (view, previous) => {
+                if (disposed || readonly) return;
+                if (view.state.doc !== previous.doc || !view.state.selection.eq(previous.selection) ||
+                    view.state.storedMarks !== previous.storedMarks) updateSlash(view);
+                if (view.state.doc === previous.doc) return;
+                // Mark the draft at once (cheap), so nothing from outside can replace it.
+                onEdit?.();
+                // Serializing the whole document is O(size): do it once typing pauses,
+                // not on every keystroke. Explicit flush() calls still save immediately.
+                clearTimeout(updateTimer);
+                updateTimer = setTimeout(flushWhenIdle, 250);
+              },
+              destroy: () => { clearTimeout(updateTimer); slash = null; viewRef = undefined; },
+            };
+          },
         })))
         .create();
       perfCount(readonly ? 'editor.create.readonly' : 'editor.create', performance.now() - createStart);
@@ -565,7 +699,7 @@
 </script>
 
 {#if failed}
-  {#if readonly}<p class="render-error">预览加载失败，请在独立窗口查看</p>{:else}<SourceEditor {value} {onChange} />{/if}
+  {#if readonly}<p class="render-error">预览加载失败，请在独立窗口查看</p>{:else}<SourceEditor bind:this={fallback} {value} {onChange} {editorShortcuts} />{/if}
 {:else}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="editor-layout" class:readonly bind:this={layout} onmouseleave={() => (codeHover = null)}>
@@ -623,6 +757,22 @@
         </div>
       {/if}
     {/if}
+    {#if slash && !readonly}
+      <div class="slash-menu" role="menu" aria-label="斜杠命令" bind:this={slashMenu}
+        style:left="{slash.left}px" style:top="{slash.top}px" style:max-height="{slash.height}px">
+        {#each slash.items as item, i (item.id)}
+          {@const Icon = 'run' in item ? Sparkles : slashIcons[item.id]}
+          {#if 'run' in item && (!i || !('run' in slash.items[i - 1]))}
+            <small>{ai?.hint}</small>
+          {/if}
+          <button type="button" role="menuitem" tabindex="-1" class:active={i === slashIndex}
+            onmousedown={e => e.preventDefault()} onpointermove={() => slashIndex = i} onclick={() => chooseSlash(item)}>
+            <Icon size={14} />{item.label}
+            {#if item.id === 'toggleTask' && editorShortcuts.toggleTask}<kbd>{shortcutLabel(editorShortcuts.toggleTask)}</kbd>{/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
     {#if findOpen}
       <FindBar bind:this={findBar} query={findQuery} matchIndex={findIndex} matchCount={findCount} onQuery={q => runFind(q)} onNext={() => stepFind(1)} onPrev={() => stepFind(-1)} onClose={closeFind} />
     {/if}
@@ -635,7 +785,7 @@
       </div>
     {/if}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_mouse_events_have_key_events, a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions -->
-    <div class="milkdown-host" bind:this={root} role="application" onclick={handleHostClick} onkeydown={taskKey} onmouseover={handleHostMouseOver} onscroll={() => (codeHover = null)}></div>
+    <div class="milkdown-host" bind:this={root} role="application" onclick={handleHostClick} onmouseover={handleHostMouseOver} onscroll={() => { codeHover = null; slash = null; }}></div>
   </div>
 {/if}
 
@@ -660,14 +810,28 @@
   }
   .editor-actions button:hover, .insert-menu button:hover, .editor-actions button[aria-expanded="true"] { background: var(--pin-active); color: var(--pin-accent); }
   .editor-actions button:active, .insert-menu button:active { transform: scale(.96); }
-  .insert-menu {
-    position: absolute; z-index: 7; right: 20px; bottom: 42px; padding: 4px; min-width: 112px;
+  .insert-menu { right: 20px; bottom: 42px; min-width: 112px; }
+  .insert-menu, .slash-menu {
+    position: absolute; z-index: 7; padding: 4px;
     max-height: calc(100% - 50px); overflow: auto;
     border-radius: var(--radius); background: var(--material); box-shadow: var(--material-shadow);
     -webkit-backdrop-filter: var(--material-blur); backdrop-filter: var(--material-blur);
     transform-origin: bottom right;
   }
   .insert-menu button { width: 100%; color: var(--pin-text, var(--text)); white-space: nowrap; }
+  .slash-menu { box-sizing: border-box; width: min(224px, 100% - 8px); overscroll-behavior: contain; }
+  .slash-menu button {
+    display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px;
+    font: inherit; font-size: 12px; color: var(--pin-text, var(--text)); cursor: pointer;
+    border: none; border-radius: var(--radius-sm); background: transparent; white-space: nowrap;
+  }
+  .slash-menu small { display: block; position: sticky; top: 0; background: var(--surface-raised); padding: 5px 8px; overflow-wrap: anywhere; font-size: 11px; color: var(--pin-muted, var(--muted)); }
+  .slash-menu small ~ button { scroll-margin-top: 42px; }
+  .slash-menu button.active { background: var(--px-selected); box-shadow: var(--px-selected-edge); }
+  .slash-menu kbd { margin-left: auto; font: inherit; font-size: 10px; color: var(--pin-muted); overflow: hidden; text-overflow: ellipsis; }
+  @media (prefers-reduced-motion: no-preference) {
+    .slash-menu button { transition: background var(--motion-fast); }
+  }
   .task-tools {
     /* Same column as the text below: 820px plus the host's 16px padding and 10px scrollbar gutter. */
     box-sizing: border-box; width: 100%; max-width: 862px; margin: 0 auto;

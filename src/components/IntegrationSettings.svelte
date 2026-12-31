@@ -6,11 +6,12 @@
  import { findNoteWindow } from '$lib/noteWindows';
  import { requestWindowVisibility } from '$lib/windowVisibility';
  import { clientGuides, mcpServersJson, setupPrompt, type ClientId, type McpPaths } from '$lib/mcpSetup';
+ import AISettings from './AISettings.svelte';
+ import ReviewBanner from './ReviewBanner.svelte';
  type Entry = NonNullable<NotesFile['history']>[number];
- type Proposal={reviewId:string;id:string;client:string;expectedRevision:number;patch:{title?:string;content?:string}};
- let settings=$state({enabled:false,write:false,scope:'selected',noteIds:[] as string[],tags:[] as string[],connectionFile:'',lastConnectedAt:null as number|null,lastClient:'',pending:null as Proposal|null,listening:false});
+ let settings=$state({enabled:false,write:false,scope:'selected',noteIds:[] as string[],tags:[] as string[],connectionFile:'',lastConnectedAt:null as number|null,lastClient:'',listening:false});
  let history=$state<Entry[]>([]);let notes=$state<Record<string,PinNote>>({});let status=$state('');let busy=$state(false);
- const opLabel:Record<string,string>={create:'新建',save:'修改',archive:'归档',trash:'移到回收站',restore:'恢复',undo:'恢复前的版本',reminder:'提醒',appearance:'外观'};
+ const opLabel:Record<string,string>={create:'新建',save:'修改',archive:'归档',trash:'移到回收站',restore:'恢复',undo:'恢复前的版本',reminder:'提醒',appearance:'外观',toggleTask:'切换待办完成状态'};
  async function refresh(){
    try{
       const next=await invoke<typeof settings>('integration_status');
@@ -20,16 +21,17 @@
      history=(file.history??[]).filter(h=>h.source==='agent'||h.op==='undo').reverse();
    }catch(e){status=String(e);}
  }
- // Polls only while this view is shown and the window is visible.
  onMount(()=>{
    void refresh();void loadSetup();
-   const timer=setInterval(()=>{if(document.visibilityState==='visible')void refresh();},5000);
-   // A review request shows up right away instead of on the next poll.
-   const pending=listen('integration-pending',()=>void refresh());
-   // Re-check clients when coming back, e.g. after an agent finished configuring them.
-   const back=()=>{if(document.visibilityState==='visible')void loadSetup();};
+   const connection=listen<{lastClient:string;lastConnectedAt:number}>('integration-connected',({payload})=>{
+     settings.lastClient=payload.lastClient;settings.lastConnectedAt=payload.lastConnectedAt;
+   });
+   const changes=listen<{op:string}>('notes-changed',({payload})=>{
+     if(!['focus','window'].includes(payload.op))void refresh();
+   });
+   const back=()=>{if(document.visibilityState==='visible'){void loadSetup();void refresh();}};
    document.addEventListener('visibilitychange',back);window.addEventListener('focus',back);
-   return()=>{clearInterval(timer);void pending.then(stop=>stop());document.removeEventListener('visibilitychange',back);window.removeEventListener('focus',back);};
+   return()=>{void connection.then(stop=>stop());void changes.then(stop=>stop());document.removeEventListener('visibilitychange',back);window.removeEventListener('focus',back);};
  });
  type Setup={connectionFile:string;scriptFile:string|null;nodePath:string;translocated:boolean;clients:{id:ClientId;installed:boolean;configured:boolean}[]};
  let setup=$state<Setup|null>(null);let openClient=$state<ClientId|''>('');
@@ -44,7 +46,6 @@
  const active=$derived(Object.values(notes).filter(n=>n.lifecycle==='active'));
  const availableTags=$derived([...new Set([...settings.tags,...active.flatMap(n=>n.tags??[])])].sort());
  async function save(){busy=true;try{const {enabled,write,scope,noteIds,tags}=settings;await invoke('integration_configure',{enabled,write,scope,noteIds,tags});status='设置已保存';}catch(e){status=`未保存：${e}`;}finally{await refresh();busy=false;}}
- async function review(reviewId:string,accept:boolean){busy=true;try{await invoke('integration_review',{reviewId,accept});status=accept?'已应用覆盖，可在修改记录中撤销':'已拒绝覆盖';}catch(e){status=String(e);}finally{await refresh();busy=false;}}
  /** The newest change to a note that nothing has changed since can simply be undone. */
  function isLatest(item:Entry){
    const current=notes[item.note.id];
@@ -53,7 +54,8 @@
  }
  async function restore(item:Entry){
    const id=item.note.id; const current=notes[id];
-   if(!isLatest(item)){
+   const task=item.op==='toggleTask';
+   if(!task && !isLatest(item)){
      const later=current?Math.max(0,current.revision-(item.note.revision??0)-1):0;
      const message=`恢复「${item.note.title||'未命名便签'}」到 ${new Date(item.at).toLocaleString()} 之前的版本？\n\n`+
        `· 当前内容会被替换${later?`，此后的 ${later} 次修改也会被覆盖`:''}。\n· 替换前的当前版本会先保存为一条“恢复前的版本”记录，可以再恢复回来。\n`+
@@ -64,17 +66,19 @@
    try{
      // Save every open draft of this note first; a failed save stops the restore.
      await flushNoteSave(id);
-     const win=await findNoteWindow(id); if(win)await requestWindowVisibility(win.label,false);
+     const win=task?null:await findNoteWindow(id); if(win)await requestWindowVisibility(win.label,false);
      const fresh=(await loadNotes()).notes[id]; if(!fresh)throw new Error('便签已不存在');
      await noteOperation(fresh,'undo',{historyId:item.at});
      if(win)await win.destroy().catch(()=>{});
-     status=isLatest(item)?'已撤销这次修改，便签位于中心':'已恢复到所选版本；替换前的版本保留在下方列表';
+     status=task?'已撤销待办状态修改':isLatest(item)?'已撤销这次修改，便签位于中心':'已恢复到所选版本；替换前的版本保留在下方列表';
      await refresh();
    }catch(e){status=`未恢复：${e}`;}
    finally{busy=false;}
  }
 </script>
 <section>
+  <ReviewBanner />
+  <AISettings />
   <label class="row"><span>启用本地 MCP</span><input type="checkbox" role="switch" disabled={busy} bind:checked={settings.enabled} onchange={save}/></label>
   <label class="row"><span>允许客户端修改便签</span><input type="checkbox" role="switch" disabled={!settings.enabled||busy} bind:checked={settings.write} onchange={save}/></label>
   <label class="row"><span>读写范围</span><select disabled={busy} bind:value={settings.scope} onchange={save}><option value="selected">指定便签或标签</option><option value="active">所有普通便签</option><option value="all">全部（含归档与回收站）</option></select></label>
@@ -88,20 +92,6 @@
   {/if}
  <p class="state" class:on={settings.enabled&&settings.listening}><i></i>{settings.enabled&&settings.listening?'本机连接已就绪':'集成已关闭'}{settings.lastConnectedAt?` · 最近连接 ${new Date(settings.lastConnectedAt).toLocaleString()}`:''}</p>
   {#if settings.lastConnectedAt}<small>最近客户端（自报）：{settings.lastClient||'未知客户端'}</small>{/if}
-  {#if settings.pending}
-    {@const p=settings.pending}
-    {@const n=notes[p.id]}
-    <h3>待确认的覆盖</h3><p>{p.client||'未知客户端'} · {n?.title||'未命名便签'} · 版本 {p.expectedRevision}</p>
-    {#each ['title','content'] as key}
-      {#if p.patch[key as keyof Proposal['patch']]!==undefined}
-        <small>当前{key==='title'?'标题':'正文'}</small><pre>{n?.[key as 'title'|'content']}</pre>
-        <small>拟替换为</small><pre>{p.patch[key as keyof Proposal['patch']]||'（空）'}</pre>
-      {/if}
-    {/each}
-    {#if n?.revision!==p.expectedRevision}<p>便签版本已变化，请拒绝此请求后重新读取。</p>{/if}
-    <button disabled={busy||n?.revision!==p.expectedRevision} onclick={()=>review(p.reviewId,true)}>确认覆盖</button>
-    <button disabled={busy} onclick={()=>review(p.reviewId,false)}>拒绝</button>
-  {/if}
   <h3>接入 AI 客户端</h3>
  <p>复制提示词，发给任意一个 agent（如 Claude Code、Codex）。它会检查本机装了哪些客户端，只给装了的逐个配好，最后列出还需要你手动做的事。路径已自动填入。</p>
  {#if setup?.translocated}<p class="warn">驻墨正从临时位置运行（下载目录或磁盘映像）。请先把它拖进“应用程序”文件夹并重新打开，否则写进配置的路径之后会失效。</p>{/if}
@@ -130,12 +120,16 @@
  </div>
  <p>配好后保持驻墨运行（可收进托盘），在 agent 里直接用自然语言说，比如“把刚才的结论记到驻墨”“搜一下驻墨里关于报销的便签”“明早 9 点提醒我看这张便签”。</p>
  <code>{settings.connectionFile}</code>
- <p>客户端可用标签和颜色新建便签，也可直接放到桌面。修改需要当前版本，便签有未保存的草稿时不能写入。最多保留 100 条可恢复记录。</p>
+ <p>客户端可用标签和颜色新建便签，也可直接放到桌面。修改正文或待办需要当前版本，且便签不能有未保存的草稿。标签、收藏和配色可独立更新。最多保留 100 条可恢复记录。</p>
  <h3>客户端修改记录</h3>
  {#each history as item(item.at)}
    {@const latest=isLatest(item)}
     <div class="change"><span>{item.note.title||'未命名便签'}<small>{new Date(item.at).toLocaleString()} · {item.source==='agent'?`${item.client||'未知客户端'} · `:''}{opLabel[item.op]??item.op}</small></span>
-     <button disabled={busy} title={latest?'撤销 agent 的这次修改':'用这次修改之前的版本替换当前内容'} onclick={()=>restore(item)}>{latest?'撤销这次修改':'恢复到此前版本'}</button></div>
+     {#if item.op==='toggleTask'}
+       <button disabled={busy} onclick={()=>restore(item)}>撤销待办修改</button>
+     {:else}
+     <button disabled={busy} title={latest?'撤销 agent 的这次修改':'用这次修改之前的版本替换当前内容'} onclick={()=>restore(item)}>{latest?'撤销这次修改':'恢复到此前版本'}</button>
+     {/if}</div>
  {:else}<p>暂无修改</p>{/each}
  <p role="status">{status}</p>
 </section>

@@ -1,14 +1,22 @@
 <script lang="ts">
   import FindBar from "./FindBar.svelte";
 
+  import { createEditorShortcutLookup, defaultEditorShortcuts, type EditorShortcutConfig } from "$lib/editorShortcuts";
+  import { listEnter, moveSelectedLines, sourceCommand, sourceTaskInput, wrapPasteUrl, type EditResult } from "$lib/sourceMarkdown";
+
   type Props = {
+    editorShortcuts?: EditorShortcutConfig;
+    readonly?: boolean;
     value: string;
     onChange: (value: string) => void;
     autoFocus?: boolean;
   };
   type HistoryEntry = { text: string; start: number; end: number };
 
-  let { value, onChange, autoFocus = false }: Props = $props();
+  let { value, onChange, autoFocus = false, readonly = false, editorShortcuts = defaultEditorShortcuts }: Props = $props();
+  const shortcuts = createEditorShortcutLookup();
+  $effect(() => shortcuts.update(editorShortcuts));
+  let composing = false;
   let textarea = $state<HTMLTextAreaElement>();
   let findBar = $state<FindBar>();
   let findOpen = $state(false);
@@ -96,38 +104,51 @@
   });
 
   function handleKeydown(event: KeyboardEvent) {
-    if (!textarea || event.isComposing || event.keyCode === 229) return;
-
+    if (!textarea || readonly || composing || event.isComposing || event.keyCode === 229) return;
     const mod = event.metaKey || event.ctrlKey;
+    const { selectionStart: start, selectionEnd: end } = textarea;
 
-    if (mod && event.key.toLowerCase() === "z") {
-      event.preventDefault();
-      if (event.shiftKey) {
-        redo();
-      } else {
-        undo();
+    if (mod || event.altKey) {
+      if (event.altKey && !mod && !event.shiftKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        event.preventDefault();
+        updateSelection(moveSelectedLines(value, start, end, event.key === "ArrowUp" ? -1 : 1));
+        return;
       }
-    } else if (mod && event.key.toLowerCase() === "y") {
-      event.preventDefault();
-      redo();
-    } else if (event.key === "Tab") {
+      const action = shortcuts.match(event);
+      if (action) {
+        event.preventDefault();
+        updateSelection(sourceCommand(value, start, end, action));
+      } else if (mod && !event.altKey && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) redo();
+        else undo();
+      } else if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        redo();
+      }
+      return;
+    }
+    if (event.key === "Tab") {
       event.preventDefault();
       updateSelection(event.shiftKey ? unindentSelection(value, textarea) : indentSelection(value, textarea));
-    } else if (mod && event.key.toLowerCase() === "b") {
+    } else if (!event.shiftKey && start === end && (event.key === "Enter" || event.key === " ")) {
+      const result = event.key === "Enter" ? listEnter(value, start) : sourceTaskInput(value, start);
+      if (!result) return;
       event.preventDefault();
-      wrapSelection("**");
-    } else if (mod && event.key.toLowerCase() === "i") {
-      event.preventDefault();
-      wrapSelection("*");
-    } else if (event.key === "Enter") {
-      const insertion = nextListMarker(value, textarea.selectionStart);
-      if (!insertion) return;
-      event.preventDefault();
-      insertText(`\n${insertion}`);
+      updateSelection(result);
     }
   }
 
+  function handlePaste(event: ClipboardEvent) {
+    if (!textarea || readonly || composing || !event.clipboardData || textarea.selectionStart === textarea.selectionEnd) return;
+    const result = wrapPasteUrl(value, textarea.selectionStart, textarea.selectionEnd, event.clipboardData.getData("text/plain"));
+    if (!result) return;
+    event.preventDefault();
+    updateSelection(result);
+  }
+
   function handleInput(event: Event) {
+    if (readonly) return;
     const next = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget.value : value;
     const inputEvent = event instanceof InputEvent ? event : undefined;
     const merge = shouldMergeInput(next, inputEvent?.inputType ?? "input");
@@ -137,32 +158,18 @@
     });
   }
 
-  function wrapSelection(mark: string) {
-    if (!textarea) return;
-    const start = textarea.selectionStart;
-    const end = textarea.selectionEnd;
-    const selected = value.slice(start, end);
-    const next = `${value.slice(0, start)}${mark}${selected}${mark}${value.slice(end)}`;
-    commit(next, { merge: false, inputChange: false, selection: [start + mark.length, end + mark.length] });
-    queueSelection(start + mark.length, end + mark.length);
-  }
-
-  function insertText(text: string) {
-    if (!textarea) return;
-    const start = textarea.selectionStart;
-    const end = textarea.selectionEnd;
-    const caret = start + text.length;
-    commit(`${value.slice(0, start)}${text}${value.slice(end)}`, {
-      merge: false,
-      inputChange: false,
-      selection: [caret, caret],
-    });
-    queueSelection(caret, caret);
-  }
-
-  function updateSelection(result: EditResult) {
+  function updateSelection(result: EditResult | null) {
+    if (!result || readonly) return;
     commit(result.value, { merge: false, inputChange: false, selection: [result.start, result.end] });
     queueSelection(result.start, result.end);
+  }
+
+  export function applyAI(next: string) {
+    if (!textarea || readonly || composing) return false;
+    commit(next, { merge: false, inputChange: false, selection: [next.length, next.length] });
+    textarea.focus();
+    queueSelection(next.length, next.length);
+    return true;
   }
 
   function commit(next: string, options: { merge: boolean; inputChange: boolean; selection?: [number, number] }) {
@@ -242,12 +249,6 @@
     });
   }
 
-  type EditResult = {
-    value: string;
-    start: number;
-    end: number;
-  };
-
   function indentSelection(text: string, input: HTMLTextAreaElement): EditResult {
     const { lineStart, lineEnd, selectedLines } = selectedLineRange(text, input);
     const replacement = selectedLines.map((line) => `  ${line}`).join("\n");
@@ -290,19 +291,6 @@
 
     return { lineStart, lineEnd, selectedLines };
   }
-
-  function nextListMarker(text: string, cursor: number) {
-    const lineStart = text.lastIndexOf("\n", cursor - 1) + 1;
-    const line = text.slice(lineStart, cursor);
-    const unordered = line.match(/^(\s*)([-*+])\s+(.*)$/);
-    const ordered = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
-    const task = line.match(/^(\s*)-\s+\[( |x|X)\]\s+(.*)$/);
-
-    if (task) return task[3] ? `${task[1]}- [ ] ` : "";
-    if (unordered) return unordered[3] ? `${unordered[1]}${unordered[2]} ` : "";
-    if (ordered) return ordered[3] ? `${ordered[1]}${Number(ordered[2]) + 1}. ` : "";
-    return "";
-  }
 </script>
 
 <div class="source-wrap">
@@ -316,7 +304,11 @@
     spellcheck="false"
     {...{ autocorrect: 'off' }}
     autocapitalize="off"
+    {readonly}
     value={value}
+    oncompositionstart={() => composing = true}
+    oncompositionend={() => composing = false}
+    onpaste={handlePaste}
     oninput={handleInput}
     onkeydown={handleKeydown}
   ></textarea>

@@ -20,9 +20,12 @@
   import { loadSettings, saveSettings, isMacPlatform, isNativeApp, normalizeShortcut, platformDefaultShortcuts, shortcutIdentity, shortcutKeyFromEvent, shortcutLabel,
     trashDayOptions, type AppSettings, type AppearanceSettings, type ShadowLevel, type ThemeMode } from '$lib/settings';
 
+  import { defaultEditorShortcuts, editorActions, editorActionLabels, editorShortcutConflict, editorShortcutFromEvent,
+    normalizeEditorShortcut, type EditorShortcutAction, type EditorShortcutConfig } from '$lib/editorShortcuts';
+
   type Category = 'appearance' | 'window' | 'shortcuts' | 'integration' | 'data';
-  let { onClose, shortcutStatus = '', onExportCurrent, initial = 'appearance' }:
-    { onClose: () => void; shortcutStatus?: string; onExportCurrent?: () => void; initial?: Category } = $props();
+  let { onClose, onEditorShortcuts, shortcutStatus = '', onExportCurrent, initial = 'appearance' }:
+    { onClose: () => void; onEditorShortcuts?: (config: EditorShortcutConfig) => void; shortcutStatus?: string; onExportCurrent?: () => void; initial?: Category } = $props();
 
   const categories: Array<{ id: Category; label: string; icon: typeof Palette }> = [
     { id: 'appearance', label: '外观', icon: Palette },
@@ -38,7 +41,9 @@
   let saveError = $state('');
   let saveNote = $state('');
   let pending: AppSettings | undefined;
-  let recordingFor = $state<keyof AppSettings['shortcuts'] | null>(null);
+  type ShortcutName = keyof AppSettings['shortcuts'] | EditorShortcutAction;
+  let recordingFor = $state<ShortcutName | null>(null);
+  let errorFor = $state<ShortcutName | 'globals' | 'editor' | null>(null);
   let shortcutError = $state('');
   type AutostartStatus = {
     registered: boolean;
@@ -162,8 +167,10 @@
     ['穿透参考模式（桌面便签）', `${mod}⇧G`],
     ['切换源码模式', `${mod}/`],
     ['打开设置', `${mod},`],
-    ['加粗 / 斜体', `${mod}B / ${mod}I`],
-    ['切换待办完成', `${mod}⇧Enter`],
+    ['斜杠命令（可视编辑）', '/'],
+    ['上下移动行或待办', 'Alt+↑ / ↓'],
+    ['给选中文字添加链接', '选中后粘贴网址'],
+    ['行首直接建待办', '[] / 【】 + 空格'],
   ];
 
   onMount(() => {
@@ -182,7 +189,10 @@
       const result = await saveSettings($state.snapshot(next) as AppSettings);
       if (pending !== next) return;
       if (result === 'saved') { await emit('settings-changed', $state.snapshot(next)); saveNote = '已保存'; }
-      else saveNote = '浏览器预览：仅保存在本页，不代表应用已保存';
+      else {
+        onEditorShortcuts?.(next.editorShortcuts);
+        saveNote = '浏览器预览：仅保存在本页，不代表应用已保存';
+      }
       pending = undefined;
     } catch (error) {
       if (pending === next) saveError = `设置未保存：${error}`;
@@ -241,20 +251,52 @@
     catch { autoStartStatus = '无法打开系统设置，请在任务管理器的“启动应用”中启用 PinNote'; }
   }
 
-  function setShortcut(key: keyof AppSettings['shortcuts'], value: string) {
+  function startRecording(key: ShortcutName) {
+    shortcutError = '';
+    recordingFor = recordingFor === key ? null : key;
+  }
+  function setGlobals(next: AppSettings['shortcuts'], key: ShortcutName | 'globals' = 'globals') {
     if (!settings) return;
-    const normalized = normalizeShortcut(value), identity = shortcutIdentity(normalized);
-    if (Object.entries(settings.shortcuts).some(([name, s]) => name !== key && shortcutIdentity(s) === identity)) {
+    errorFor = key;
+    recordingFor = null;
+    const keys = Object.values(next);
+    if (new Set(keys.map(shortcutIdentity)).size !== keys.length) {
       shortcutError = '这个快捷键已被另一项使用'; return;
     }
+    const conflict = editorActions.find(a => settings!.editorShortcuts[a] &&
+      keys.some(k => normalizeEditorShortcut(k) === settings!.editorShortcuts[a]));
+    if (conflict) { shortcutError = `与 Markdown 编辑器「${editorActionLabels[conflict]}」冲突，请先清除原绑定`; return; }
     shortcutError = '';
-    patch('shortcuts', { ...settings.shortcuts, [key]: normalized });
+    patch('shortcuts', next);
+  }
+  function setShortcut(key: keyof AppSettings['shortcuts'], value: string) {
+    if (settings) setGlobals({ ...settings.shortcuts, [key]: normalizeShortcut(value) }, key);
+  }
+  function setEditorShortcut(action?: EditorShortcutAction, value = '') {
+    if (!settings) return;
+    recordingFor = null;
+    errorFor = action ?? 'editor';
+    const next = action ? { ...settings.editorShortcuts, [action]: value } : { ...defaultEditorShortcuts };
+    for (const key of action ? [action] : editorActions) {
+      shortcutError = editorShortcutConflict(key, next[key], next, settings.shortcuts);
+      if (shortcutError) return;
+    }
+    patch('editorShortcuts', next);
   }
   function recordKey(event: KeyboardEvent) {
-    if (!recordingFor || event.isComposing) return;
+    if (!recordingFor || event.isComposing || event.keyCode === 229) return;
     event.preventDefault(); event.stopPropagation();
-    if (event.key === 'Escape') { recordingFor = null; return; }
+    if (event.key === 'Escape') { shortcutError = ''; recordingFor = null; return; }
     if (['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) return;
+    errorFor = recordingFor;
+    if (recordingFor in defaultEditorShortcuts) {
+      const action = recordingFor as EditorShortcutAction;
+      if (event.key === 'Backspace' || event.key === 'Delete') { setEditorShortcut(action, ''); return; }
+      const binding = editorShortcutFromEvent(event);
+      if (!binding) { shortcutError = '请使用 Ctrl、Cmd 或 Alt 搭配一个按键'; return; }
+      setEditorShortcut(action, binding);
+      return;
+    }
     const parts: string[] = [];
     if (event.ctrlKey) parts.push('Ctrl');
     if (event.altKey) parts.push(isMacPlatform() ? 'Option' : 'Alt');
@@ -262,7 +304,7 @@
     if (event.metaKey) parts.push('Cmd');
     if (!parts.length) { shortcutError = isMacPlatform() ? '请至少包含 Ctrl、Option、Shift 或 Cmd' : '请至少包含 Ctrl、Alt 或 Shift'; return; }
     const key = shortcutKeyFromEvent(event); if (!key) return;
-    setShortcut(recordingFor, [...parts, key].join('+'));
+    setShortcut(recordingFor as keyof AppSettings['shortcuts'], [...parts, key].join('+'));
     recordingFor = null;
   }
 
@@ -292,7 +334,7 @@
   <nav aria-label="设置分类">
     <button class="back" onclick={onClose}><ArrowLeft size={15} />返回便签</button>
     {#each categories as item}
-      <button class="category" class:current={category === item.id} aria-current={category === item.id ? 'page' : undefined} onclick={() => category = item.id}>
+      <button class="category" class:current={category === item.id} aria-current={category === item.id ? 'page' : undefined} onclick={() => { category = item.id; recordingFor = null; shortcutError = ''; }}>
         <item.icon size={15} />{item.label}
       </button>
     {/each}
@@ -384,18 +426,34 @@
           <input type="checkbox" role="switch" checked={settings.defaultNote.alwaysOnTop} onchange={e => patch('defaultNote', { ...settings!.defaultNote, alwaysOnTop: e.currentTarget.checked })} /></label>
       {:else if category === 'shortcuts'}
         <h2>快捷键</h2>
+        <h3>全局快捷键</h3>
         {#each [['toggleWindow', '显示或隐藏全部便签'], ['newNote', '新建便签'], ['quickCapture', '快速速记']] as [key, text]}
           {@const k = key as keyof AppSettings['shortcuts']}
           <div class="row"><div><b>{text}</b></div>
             <div class="shortcut">
-              <button class="keys" class:recording={recordingFor === k} onclick={() => { shortcutError = ''; recordingFor = recordingFor === k ? null : k; }}>
+              <button class="keys" class:recording={recordingFor === k} onclick={() => startRecording(k)}>
                 {recordingFor === k ? '按下组合键' : shortcutLabel(settings.shortcuts[k])}</button>
               <button class="icon" title="恢复默认" aria-label="恢复默认" onclick={() => setShortcut(k, platformDefaultShortcuts()[k])}><RotateCcw size={13} /></button>
             </div></div>
+          {#if shortcutError && errorFor === k}<p class="warn" role="alert">{shortcutError}</p>{/if}
         {/each}
-        {#if shortcutError}<p class="warn" role="alert">{shortcutError}</p>{/if}
         {#if shortcutStatus}<p class="warn" role="alert">{shortcutStatus}</p>{/if}
-        <button class="text" onclick={() => patch('shortcuts', { ...platformDefaultShortcuts() })}><RotateCcw size={13} />全部恢复默认</button>
+        <button class="text" onclick={() => setGlobals({ ...platformDefaultShortcuts() })}><RotateCcw size={13} />全部恢复默认</button>
+        {#if shortcutError && errorFor === 'globals'}<p class="warn" role="alert">{shortcutError}</p>{/if}
+        <h3>Markdown 编辑器快捷键</h3>
+        <p class="muted">点击快捷键后按下组合键。按 Backspace 或 Delete 清除，按 Esc 取消。</p>
+        {#each editorActions as action}
+          <div class="row"><div><b>{editorActionLabels[action]}</b></div>
+            <div class="shortcut">
+              <button class="keys" class:recording={recordingFor === action} onclick={() => startRecording(action)}>
+                {recordingFor === action ? '按下组合键' : shortcutLabel(settings.editorShortcuts[action]) || '未设置'}</button>
+              <button class="icon" title="恢复默认" aria-label="恢复{editorActionLabels[action]}默认快捷键"
+                onclick={() => setEditorShortcut(action, defaultEditorShortcuts[action])}><RotateCcw size={13} /></button>
+            </div></div>
+          {#if shortcutError && errorFor === action}<p class="warn" role="alert">{shortcutError}</p>{/if}
+        {/each}
+        <button class="text" onclick={() => setEditorShortcut()}><RotateCcw size={13} />恢复默认</button>
+        {#if shortcutError && errorFor === 'editor'}<p class="warn" role="alert">{shortcutError}</p>{/if}
         <h3>应用内快捷键</h3>
         <dl>{#each inApp as [name, keys]}<dt>{name}</dt><dd><kbd>{keys}</kbd></dd>{/each}</dl>
       {:else if category === 'integration'}

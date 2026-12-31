@@ -332,6 +332,32 @@ mod tests {
     }
 
     #[test]
+    fn full_backups_and_restores_isolate_local_ai_even_with_extra_files() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let local = tempfile::tempdir()?;
+        let bundles = tempfile::tempdir()?;
+        sample(source.path(), "source")?;
+        fs::write(source.path().join("assets/lost.png"), "present")?;
+        sample(local.path(), "local")?;
+        let name = "ai-local.json";
+        fs::write(source.path().join(name), r#"{"credentialRef":"source-only"}"#)?;
+        fs::write(local.path().join(name), "local-only")?;
+        let package = export_to(source.path(), bundles.path(), "InkPin-auto")?;
+        assert!(!package.join(name).exists());
+        assert!(!fs::read_to_string(package.join("manifest.json"))?.contains(name));
+        fs::write(package.join(name), "unexpected")?;
+        apply(&package, local.path())?;
+        assert_eq!(fs::read(local.path().join(name))?, b"local-only");
+        let path = package.join("manifest.json");
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+        manifest.files.insert(name.into(), digest(b"unexpected"));
+        fs::write(path, serde_json::to_vec(&manifest)?)?;
+        assert!(apply(&package, local.path()).is_err());
+        assert_eq!(fs::read(local.path().join(name))?, b"local-only");
+        Ok(())
+    }
+
+    #[test]
     fn migration_checks_manifest_and_replaces_portable_data_only() -> Result<()> {
         let a = tempfile::tempdir()?;
         let b = tempfile::tempdir()?;

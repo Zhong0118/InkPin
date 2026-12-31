@@ -1,9 +1,12 @@
+mod ai;
+mod ai_credentials;
 mod autostart;
 mod backup;
 mod diag;
 mod external_backup;
 mod portable;
 mod integration;
+mod integration_tools;
 mod journal;
 mod notes;
 mod perf;
@@ -31,6 +34,20 @@ use tauri::{
 struct NotesFileLock(Mutex<()>);
 struct TemplatesFileLock(Mutex<()>);
 struct MainNoteId(Mutex<Option<String>>);
+struct CenterSelection(Mutex<Option<String>>);
+
+#[tauri::command]
+fn set_center_selection(window: tauri::WebviewWindow, state: tauri::State<'_, CenterSelection>, id: Option<String>) -> Result<(), String> {
+    if window.label() != "main" { return Err("Only main can report the center selection".into()); }
+    let visible = window.is_visible().map_err(|e| e.to_string())?;
+    let mut selected = state.0.lock().map_err(|_| "Cannot lock center selection")?;
+    if selected.is_some() && *selected != id {
+        window.state::<ai::Jobs>().cancel("main", None);
+    }
+    *selected = id.filter(|_| visible);
+    Ok(())
+}
+
 // Window-owned display intent lasts for this run. Overflowed tabs still own a queue slot.
 struct ShownDesktopNotes(Mutex<HashSet<String>>);
 struct GhostWindows(Mutex<HashSet<String>>);
@@ -177,6 +194,10 @@ fn hide_window_on_main(window: &tauri::WebviewWindow) -> Result<(), String> {
     let result = window.hide().map_err(|e| e.to_string());
     #[cfg(windows)]
     let result = result.and_then(|_| windows_surface::verify_hidden(window));
+    if result.is_ok() { window.state::<ai::Jobs>().cancel(window.label(), None); }
+    if result.is_ok() && window.label() == "main" {
+        if let Ok(mut selected) = window.state::<CenterSelection>().0.lock() { *selected = None; }
+    }
     diag::window(window, if result.is_ok() { "hide_native_window after" } else { "hide_native_window failed" });
     result
 }
@@ -1236,7 +1257,7 @@ pub fn run() {
         .name("inkpin-storage".into())
         .spawn(move || {
             let handle: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-                load_note, save_notes, load_notes, notes::note_operation, notes::note_draft,
+                load_note, save_notes, load_notes, notes::note_operation, notes::note_draft, notes::saved_note_for_copy,
                 backup::backup_now, backup::list_backups
             ];
             for request in requests {
@@ -1267,7 +1288,9 @@ pub fn run() {
         }))
         .manage(NotesFileLock(Mutex::new(())))
         .manage(notes::Drafts::default())
+        .manage(ai::Jobs::default())
         .manage(TemplatesFileLock(Mutex::new(())))
+        .manage(CenterSelection(Mutex::new(None)))
         .manage(MainNoteId(Mutex::new(None)))
         .manage(ShownDesktopNotes(Mutex::new(HashSet::new())))
         .manage(GhostWindows(Mutex::new(HashSet::new())))
@@ -1309,6 +1332,9 @@ pub fn run() {
         })
         .on_page_load(|webview, _| backup::protect_new(webview))
         .on_window_event(move |window, event| {
+            if matches!(event, WindowEvent::Destroyed | WindowEvent::CloseRequested { .. }) {
+                window.state::<ai::Jobs>().cancel(window.label(), None);
+            }
             if matches!(event, WindowEvent::Destroyed) {
                 let _ = update_desktop_visibility(window.app_handle(), window.label(), false);
                 let _ = storage_on_close.send(StorageRequest::WindowClosed(
@@ -1375,7 +1401,7 @@ pub fn run() {
         })
         .invoke_handler(move |invoke| {
             if matches!(invoke.message.command(), "load_note" | "save_notes" | "load_notes"
-                | "note_operation" | "note_draft" | "backup_now" | "list_backups") {
+                | "saved_note_for_copy" | "note_operation" | "note_draft" | "backup_now" | "list_backups") {
                 if let Err(std::sync::mpsc::SendError(StorageRequest::Command(failed))) =
                     storage.send(StorageRequest::Command(Box::new(invoke))) {
                     failed.resolver.reject("便签存储线程已停止，请重新启动 InkPin");
@@ -1400,6 +1426,15 @@ pub fn run() {
             backup::import_image_file,
             backup::set_capture_protection,
             reminders::reminder_permission,
+            set_center_selection,
+            ai::ai_status,
+            ai::ai_configure,
+            ai::ai_clear,
+            ai::ai_test,
+            ai::ai_run,
+            ai::ai_cancel,
+            integration::integration_pending,
+            integration::integration_proposal,
             integration::integration_status,
             integration::integration_setup,
             integration::integration_configure,

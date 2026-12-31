@@ -5,7 +5,7 @@
 //!
 //! - `versions.json`: for each note, earlier titles and bodies, newest last. A version is the
 //!   text as it stood when an editing session ended: it is recorded on the first change after
-//!   a pause of `SESSION_GAP`, and before every restore.
+//!   a pause of `SESSION_GAP`, before a restore, or when applying an inline proposal.
 //! - `activity.json`: counts per half-hour bucket (UTC), so the UI can group them by local
 //!   day in any time zone: notes edited (once per note per bucket), notes created, and
 //!   checklist items ticked. Agent (MCP) changes are not the user's activity and are skipped.
@@ -208,7 +208,7 @@ pub fn after_change(app: &AppHandle, request: &Value, before: Option<&Value>, no
     }
     let mut versions = read(app, "versions.json");
     let list = versions["notes"][id].as_array().cloned().unwrap_or_default();
-    if op == "revert" || version_due(before, &list, now) {
+    if op == "revert" || request["preserveVersion"] == true || version_due(before, &list, now) {
         push_version(&mut versions, id, before);
         let _ = write(app, "versions.json", &versions);
     }
@@ -273,6 +273,17 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn task_indices_and_byte_offsets_survive_unicode_crlf_and_fences() {
+        let body = "🌱\r\n~~~md\r\n- [x] 示例\r\n~~~\r\n  - [ ] 计划\r\n* [X] 完成";
+        let rows: Vec<_> = checklist_items(body).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].line, rows[0].text, rows[0].checked), (4, "计划", false));
+        assert_eq!(rows[0].mark_offset, body.find("[ ]").unwrap() + 1);
+        assert_eq!(rows[1].mark_offset, body.find("[X]").unwrap() + 1);
+        assert_eq!(ticked(body), 1);
+    }
+
     #[test]
     fn ticked_items_are_counted_in_any_list_style() {
         assert_eq!(

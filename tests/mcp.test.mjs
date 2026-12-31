@@ -17,7 +17,7 @@ test('MCP stdio initializes, lists tools and reports offline app clearly',async(
   assert.equal(replies[0].result.serverInfo.name,'pinnote');
   assert.equal(replies[0].result.protocolVersion,'2024-11-05');
   assert.match(replies[0].result.instructions,/expectedRevision/);
-  assert.equal(replies[1].result.tools.length,11);
+  assert.equal(replies[1].result.tools.length,17);
   const createTool = replies[1].result.tools.find(t => t.name === 'create_note');
   assert.ok(createTool.inputSchema.properties.tags && createTool.inputSchema.properties.theme && createTool.inputSchema.properties.placement);
   assert.equal(replies[2].result.isError,true);
@@ -55,4 +55,91 @@ test('MCP decodes UTF-8 replies split inside a multi-byte character',async()=>{
     const [reply]=await request(path,[{method:'tools/call',params:{name:'read_note',arguments:{id:'a'}}}]);
     assert.equal(JSON.parse(reply.result.content[0].text).content,'原始记录 📝');
   }finally{await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true});}
+});
+
+test('new tool schemas distinguish observed task state, filters, metadata and proposals', async () => {
+  const [reply] = await request('/missing/inkpin.json', [{method:'tools/list'}]);
+  const schemas = Object.fromEntries(reply.result.tools.map(t => [t.name,t.inputSchema]));
+  assert.equal(Object.keys(schemas).length, 17);
+  for (const name of ['list_notes','search_notes']) {
+    const {properties:p} = schemas[name];
+    for (const field of ['tag','starred','hasOpenTasks','hasReminder','placement','lifecycle','updatedSince','limit']) assert.ok(p[field]);
+    assert.equal(p.limit.maximum,100);
+  }
+  assert.equal(schemas.list_notes.properties.limit.default,30);
+  assert.ok(schemas.search_notes.properties.match.enum.includes('all'));
+  assert.equal(schemas.list_tasks.properties.checked.default,false);
+  assert.deepEqual(schemas.toggle_task.required,['id','expectedRevision','lineIndex','text','checked']);
+  assert.deepEqual(schemas.replace_in_note.required,['id','expectedRevision','oldText','newText']);
+  assert.deepEqual(Object.keys(schemas.update_note_meta.properties),['id','tags','starred','theme','customColor']);
+  assert.deepEqual(schemas.get_active_context.properties,{});
+});
+
+test('all protocols can list and render static prompts without connecting to InkPin', async () => {
+  for (const protocolVersion of ['2024-11-05','2025-03-26','2025-06-18']) {
+    const names = ['daily-review','triage-inbox','extract-tasks'];
+    const [init,list,...rendered] = await request('/missing/inkpin.json',[
+      {method:'initialize',params:{protocolVersion}},{method:'prompts/list'},
+      ...names.map(name=>({method:'prompts/get',params:{name,arguments:{}}})),
+    ]);
+    assert.equal(init.result.protocolVersion,protocolVersion);
+    assert.deepEqual(init.result.capabilities,{tools:{},prompts:{}});
+    assert.deepEqual(list.result.prompts.map(p=>p.name),names);
+    for (const reply of rendered) {
+      const message=reply.result.messages[0];
+      assert.equal(message.role,'user');
+      assert.equal(message.content.type,'text');
+      assert.match(message.content.text,/list_notes|get_active_context/);
+    }
+  }
+});
+
+test('invalid static prompt names and arguments fail with invalid params', async () => {
+  const params = [{},{name:'unknown'},...[false,[],null,'text',{id:'a'}].map(args=>({name:'daily-review',arguments:args}))];
+  const replies = await request('/missing/inkpin.json',params.map(params=>({method:'prompts/get',params})));
+  for (const reply of replies) assert.equal(reply.error.code,-32602);
+});
+
+test('malformed mutations are rejected before contacting a client',async()=>{
+  const replies=await request('/missing/inkpin.json',[
+    {name:'toggle_task',arguments:{id:'a',lineIndex:0,text:'x',expectedRevision:1}},
+    {name:'replace_in_note',arguments:{id:'a',oldText:'x',newText:''}},
+    {name:'update_note_meta',arguments:{id:'a'}},
+    {name:'update_note_meta',arguments:{id:'a',content:'no'}},
+  ].map(params=>({method:'tools/call',params})));
+  for(const reply of replies){
+    assert.equal(reply.result.isError,true);
+    assert.doesNotMatch(reply.result.content[0].text,/PINNOTE_UNAVAILABLE/);
+  }
+});
+
+test('adapter preserves unchecked state, pending IDs and full-queue errors over loopback', async () => {
+  const dir = await mkdtemp(join(tmpdir(),'inkpin-queue-'));
+  const received = [];
+  const server = createServer(socket => socket.once('data', data => {
+    const request = JSON.parse(data);
+    received.push(request);
+    const response = request.name === 'toggle_task' ? {result:{revision:5}}
+      : request.name === 'replace_in_note' ? {result:{pending:true,reviewId:'review-1'}}
+      : {error:'REVIEW_QUEUE_FULL'};
+    socket.end(JSON.stringify(response)+'\n');
+  }));
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  try {
+    const path = join(dir,'connection.json');
+    await writeFile(path,JSON.stringify({port:server.address().port,token:'test-only'}));
+    const params = [
+      {name:'toggle_task',arguments:{id:'a',expectedRevision:4,lineIndex:0,text:'',checked:false}},
+      {name:'replace_in_note',arguments:{id:'a',expectedRevision:5,oldText:'old',newText:''}},
+      {name:'update_note',arguments:{id:'a',expectedRevision:5,title:'A'}},
+    ];
+    const replies = await request(path,params.map(params => ({method:'tools/call',params})));
+    assert.deepEqual(received.map(r=>r.arguments),params.map(p=>p.arguments));
+    assert.deepEqual(JSON.parse(replies[1].result.content[0].text),{pending:true,reviewId:'review-1'});
+    assert.equal(replies[2].result.isError,true);
+    assert.equal(replies[2].result.content[0].text,'REVIEW_QUEUE_FULL');
+  } finally {
+    await new Promise(resolve=>server.close(resolve));
+    await rm(dir,{recursive:true});
+  }
 });

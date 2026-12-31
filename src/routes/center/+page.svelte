@@ -5,7 +5,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen, emit, emitTo } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { PanelLeft, Plus, X, MoreHorizontal, Monitor, Archive, Trash2, Settings, Search, Minimize2, ChevronsLeft, ChevronsRight, PenLine, ClockArrowDown, Sun, Moon, Star, ListFilter, History, ChartColumn, Hash, Check, Bell, ListTodo, CheckCheck, MonitorDown, ArchiveRestore, CopyPlus, RefreshCw, Code2, LayoutTemplate, ChevronDown, Copy, Download, PanelRightClose, LayoutGrid, ArrowDownToLine, CornerDownRight, FileDown, EyeOff, ClipboardPaste, Ghost, Zap, Command, Keyboard, Layers } from 'lucide-svelte';
+  import { Sparkles, PanelLeft, Plus, X, MoreHorizontal, Monitor, Archive, Trash2, Settings, Search, Minimize2, ChevronsLeft, ChevronsRight, PenLine, ClockArrowDown, Sun, Moon, Star, ListFilter, History, ChartColumn, Hash, Check, Bell, ListTodo, CheckCheck, MonitorDown, ArchiveRestore, CopyPlus, RefreshCw, Code2, LayoutTemplate, ChevronDown, Copy, Download, PanelRightClose, LayoutGrid, ArrowDownToLine, CornerDownRight, FileDown, EyeOff, ClipboardPaste, Ghost, Zap, Command, Keyboard, Layers } from 'lucide-svelte';
   import { answerRelease } from '$lib/editorHandoff';
   import { captureBookmark, CompositionPendingError, compositionGuard, receiveBookmark, rememberEditorFocus, restoreBookmark, richPosition, sendBookmark, type Bookmark } from '../editorTransfer';
   import { fitBounds } from '$lib/windowGeometry';
@@ -16,6 +16,11 @@
   import SourceEditor from '../../components/SourceEditor.svelte';
   import TemplateDialog from '../../components/TemplateDialog.svelte';
   import { createNote, loadNotes, notesSnapshot, receiveNoteChange, saveNoteNow, scheduleNoteSave, flushNoteSave, noteOperation, markEdited, markSettled, classifyChange, noteConflict, onNoteConflict, onSlowSave, keepLocalVersion, takeRemoteVersion, NoteConflictError, type PinNote, type WireNoteChange } from '$lib/notesStore';
+  import { reviews } from '$lib/review';
+  import { copyAIContext } from '$lib/aiContext';
+  import InlineAI from '../../components/InlineAI.svelte';
+  import { aiMenu, aiStatus } from '$lib/inlineAI';
+  import ReviewBanner from '../../components/ReviewBanner.svelte';
   import DraftBanner from '../../components/DraftBanner.svelte';
   import { openNoteWindow, findNoteWindow } from '$lib/noteWindows';
   import { openQuickCapture } from '$lib/quickWindow';
@@ -94,6 +99,8 @@
   let revision = $state(0);
   let editor = $state<MilkdownEditor>();
   let sourceEditor = $state<SourceEditor>();
+  let inlineAI = $state<InlineAI>();
+  const ai = $derived(aiMenu($aiStatus, (action, target) => void inlineAI?.run(action, target)));
   // Draft safety for the open note: a version conflict, or the last failed save.
   let conflict = $state(false);
   let saveError = $state('');
@@ -628,6 +635,12 @@
     await select(copy.id);
     status = '已复制为新便签';
   }
+  async function copyForAI(id: string) {
+    try {
+      await copyAIContext(id, ime.assertReady, () => { if (draft?.id === id && editable) editor?.flush(); });
+      status = '已复制便签和 AI 写回上下文';
+    } catch (e) { status = `未复制：${errorText(e)}`; }
+  }
   async function copyNoteMarkdown(id: string) {
     try {
       if (draft?.id === id && editable) { ime.assertReady(); editor?.flush(); }
@@ -722,8 +735,8 @@
     try { if (await saveSettings(next) === 'saved') await emit('settings-changed', next); }
     catch (e) { status = `主题未保存：${errorText(e)}`; }
   }
-  let settingsCategory = $state<'appearance' | 'shortcuts'>('appearance');
-  async function openSettingsNow(category: 'appearance' | 'shortcuts' = 'appearance') {
+  let settingsCategory = $state<'appearance' | 'shortcuts' | 'integration'>('appearance');
+  async function openSettingsNow(category: 'appearance' | 'shortcuts' | 'integration' = 'appearance') {
     settingsCategory = category;
     menu = false;
     ctxMenu = null;
@@ -732,7 +745,7 @@
     else await showNativeWindow(getCurrentWindow(), true);
     settingsOpen = true;
   }
-  function openSettings(category: 'appearance' | 'shortcuts' = 'appearance') {
+  function openSettings(category: 'appearance' | 'shortcuts' | 'integration' = 'appearance') {
     return actionQueue.queueReopen(() => openSettingsNow(category));
   }
   async function exportCurrent() {
@@ -780,8 +793,9 @@
   function handleGlobalKeydown(e: KeyboardEvent) {
     if (e.isComposing || e.keyCode === 229) return;
     const mod = e.metaKey || e.ctrlKey;
-    if (!mod) return;
+    if (!mod || e.altKey || e.defaultPrevented || settingsOpen) return;
     const key = e.key.toLowerCase();
+    if (e.shiftKey && key !== 'f' && key !== '+' && key !== '=') return;
     if (key === 'k') {
       e.preventDefault();
       if (!settingsOpen && !versionsOpen && !reminderOpen && !templatesOpen) paletteOpen = !paletteOpen;
@@ -849,6 +863,7 @@
     ...(ghostIds.size ? [{ id: 'exit-ghost', label: `退出全部穿透参考模式（${ghostIds.size}）`, keywords: 'ghost chuantou exit', icon: Ghost, run: () => void clearAllGhosts() }] : []),
     ...(draft && draft.lifecycle === 'active' ? [
       { id: 'desktop', label: draft.placement === 'desktop' ? '定位当前桌面便签' : '将当前便签放到桌面', keywords: 'desktop pin zhuomian', icon: Monitor, run: () => run(() => desktop()) },
+      { id: 'copy-ai', label: '带上下文复制给 AI', keywords: 'copy ai context fuzhi', icon: Copy, run: () => { if (draft) void copyForAI(draft.id); } },
       { id: 'copy', label: '复制当前便签正文', keywords: 'copy markdown fuzhi', icon: Copy, run: () => { if (draft) void copyNoteMarkdown(draft.id); } },
       { id: 'export', label: '导出当前便签为 Markdown', hint: `${mac ? '⌘' : 'Ctrl+'}S`, keywords: 'export daochu', icon: Download, run: () => void exportCurrent() },
     ] : []),
@@ -931,6 +946,11 @@
     tabEdges = { left: strip.scrollLeft > 1, right: strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1 };
   };
   let showTabs = $state(true);
+  function reportSelection() {
+    const id = form.mode === 'window' && !settingsOpen && !statsOpen && !todoBoardOpen ? selected || null : null;
+    if (isNativeApp()) void invoke('set_center_selection', { id }).catch(() => {});
+  }
+  $effect(reportSelection);
   // Without the tab bar the center keeps only the open note; the list does the switching.
   $effect(() => { if (!showTabs && tabs.length > 1) tabs = selected ? [selected] : []; });
   // Keep the current tab in view when it is opened from the list, a shortcut or a drop.
@@ -1028,6 +1048,7 @@
       await waitForPaint();
       await readStartupHidden();
       const result = await startupGate.restore(collapsed);
+      reportSelection();
       logStartup('restore', !result.reported ? 'deferred' : result.pendingReveal ? 'reveal'
         : hidden === undefined ? 'unknown' : hidden ? 'hidden' : form.mode);
       if (form.mode === 'window') void checkShownDom();
@@ -1121,10 +1142,11 @@
     });
     const centerReveal = listen('center-reveal-requested', () => {
       actionQueue.cancelPendingClose();
+      reportSelection();
       void form.adoptShown(true).then(checkShownDom);
     });
     const focus = getCurrentWindow().onFocusChanged(({ payload }) => {
-      if (payload && readyReported) void form.adoptShown(false);
+      if (payload && readyReported) { reportSelection(); void form.adoptShown(false); }
     });
     let displaySignature = '';
     const clockTimer = setInterval(() => (clock = Date.now()), 60000);
@@ -1215,7 +1237,7 @@
   </div>
 {/if}
 <main bind:this={mainEl} class:folded={!sidebar || narrow} class:narrow class:drawer={narrow && sidebar} class:mac class:glass class:settings-open={settingsOpen} class:stats-open={statsOpen || todoBoardOpen} class:resizing style:--list-w="{shownListWidth}px">
-  {#if settingsOpen}<CenterSettings initial={settingsCategory} onClose={() => (settingsOpen = false)} {shortcutStatus} onExportCurrent={draft ? () => void exportCurrent() : undefined} />{/if}
+  {#if settingsOpen}<CenterSettings onEditorShortcuts={editorShortcuts => appSettings = { ...appSettings, editorShortcuts }} initial={settingsCategory} onClose={() => (settingsOpen = false)} {shortcutStatus} onExportCurrent={draft ? () => void exportCurrent() : undefined} />{/if}
   {#if statsOpen && !settingsOpen}<CenterStats {notes} {openTodos} onClose={() => (statsOpen = false)} onTag={showTag} onOpen={id => { statsOpen = false; requestSelect(id); }} />{/if}
   {#if todoBoardOpen && !settingsOpen && !statsOpen}<TodoBoard {notes} onToggleTask={toggleTaskInNote} onOpenNote={id => { todoBoardOpen = false; requestSelect(id); }} onClose={() => (todoBoardOpen = false)} />{/if}
   {#if paletteOpen}<CommandPalette {notes} commands={paletteCommands} onSelectNote={id => requestSelect(id)} onClose={() => (paletteOpen = false)} />{/if}
@@ -1232,6 +1254,9 @@
         <button aria-label="命令面板" title="命令面板：搜索命令、查看快捷键（{mac ? '⌘' : 'Ctrl+'}K）" onclick={() => (paletteOpen = true)}><Command size={15} /></button>
         <button aria-label="新建便签" title="新建便签（{mac ? '⌘' : 'Ctrl+'}N）" onclick={() => run(() => create())}><Plus size={16} /></button>
       </div>
+      {#if $reviews.length}
+        <button class="pending-reviews" onclick={() => void openSettings('integration')}>待审核的修改 · {$reviews.length}</button>
+      {/if}
       <nav>
         <div class="seg" role="radiogroup" aria-label="便签范围">
           <i class="seg-pill" class:right={filter === 'desktop'} class:hidden={filter !== 'active' && filter !== 'desktop'} aria-hidden="true"></i>
@@ -1432,8 +1457,17 @@
                     <button role="menuitem" onclick={() => { menu = false; editor?.flush(); templatesOpen = true; }}><LayoutTemplate size={14} />模板…</button>
                     <button role="menuitem" onclick={() => { menu = false; toggleSource(); }}><Code2 size={14} />{sourceMode ? '返回可视化编辑' : 'Markdown 源码'}</button>
                   {/if}
+                  {#if editable && ai}
+                    <div class="menu-label">AI 动作</div>
+                    <div class="menu-hint">{ai.hint}</div>
+                    {#each ai.items as item (item.id)}
+                      <button role="menuitem" onclick={() => { menu = false; item.run(); }}><Sparkles size={14} />{item.label}</button>
+                    {/each}
+                    <hr aria-hidden="true" />
+                  {/if}
                   <button role="menuitem" onclick={() => { menu = false; void persist().catch(() => undefined).then(() => (versionsOpen = true)); }}><History size={14} />历史版本</button>
                   <button role="menuitem" onclick={() => { menu = false; if (draft) void copyNoteMarkdown(draft.id); }}><Copy size={14} />复制正文</button>
+                  <button role="menuitem" onclick={() => { menu = false; if (draft) void copyForAI(draft.id); }}><Copy size={14} />{ai ? '带上下文复制给 AI' : '带上下文复制'}</button>
                   <button role="menuitem" onclick={() => { menu = false; void exportCurrent(); }}><Download size={14} />导出 Markdown…</button>
                   {#if editable && progress.done > 0 && progress.done < progress.total}<button role="menuitem" onclick={() => { moveCompletedBottomAction(); menu = false; }}><ArrowDownToLine size={14} />已完成项移到底部</button>{/if}
                   {#if progress.total - progress.done > 0}<button role="menuitem" onclick={() => { menu = false; void run(rolloverOpenTasks); }}><CornerDownRight size={14} />未完成项转到新便签</button>{/if}
@@ -1472,22 +1506,25 @@
         </div>
         {#if editable}
           <div class="editor-area">
+            <InlineAI bind:this={inlineAI} note={draft} owner="main" editor={sourceMode ? sourceEditor : editor} assertReady={ime.assertReady} />
+            <ReviewBanner noteId={draft.id} />
             <DraftBanner {conflict} error={saveError} busy={busy} onKeepMine={() => run(keepMine)} onTakeTheirs={() => run(() => takeTheirs())} onRetry={() => run(retrySave)} />
             {#key `${selected}:${revision}`}
               <div class="work-pane" use:restoreBookmark={{ mark: bookmark, done: () => (bookmark = undefined) }}>
                 {#if sourceMode}
-                  <SourceEditor bind:this={sourceEditor} value={draft.content} autoFocus={autoFocusId === selected} onChange={content => update({ content })} />
+                  <SourceEditor editorShortcuts={appSettings.editorShortcuts} bind:this={sourceEditor} value={draft.content} autoFocus={autoFocusId === selected} onChange={content => update({ content })} />
                 {:else}
-                  <MilkdownEditor bind:this={editor} value={draft.content} autoFocus={autoFocusId === selected} onChange={content => { if (autoFocusId === selected) autoFocusId = ''; update({ content }); }} onEdit={() => markEdited(selected)} onSettled={() => markSettled(selected)} initialPosition={richPosition(bookmark) ?? positions.get(selected)} onReminder={() => (reminderOpen = true)} onArchive={() => void run(() => operation('archive'))} />
+                  <MilkdownEditor editorShortcuts={appSettings.editorShortcuts} bind:this={editor} {ai} value={draft.content} autoFocus={autoFocusId === selected} onChange={content => { if (autoFocusId === selected) autoFocusId = ''; update({ content }); }} onEdit={() => markEdited(selected)} onSettled={() => markSettled(selected)} initialPosition={richPosition(bookmark) ?? positions.get(selected)} onReminder={() => (reminderOpen = true)} onArchive={() => void run(() => operation('archive'))} />
                 {/if}
               </div>
             {/key}
           </div>
         {:else}
           <div class="preview" transition:reveal>
+            <ReviewBanner noteId={draft.id} />
             {#if desktopEditing}<div class="notice">{#if ghostIds.has(draft.id)}正在桌面穿透参考模式 <button onclick={() => void exitGhost(draft!.id)}><Ghost size={13} />退出穿透</button>{:else}正在桌面窗口编辑 <button onclick={() => run(editHere)}><PenLine size={13} />在这里编辑</button>{/if}<button onclick={() => run(recall)}>收回中心</button></div>{/if}
             {#if draft.lifecycle !== 'active'}<div class="notice">{draft.lifecycle === 'trash' ? (trashDaysLeft(draft.trashedAt, trashDays, clock) ? `已在回收站，${trashDaysLeft(draft.trashedAt, trashDays, clock)} 天后自动永久删除` : '已在回收站') : '已归档'} <button onclick={() => run(() => operation('restore'))}>恢复</button></div>{/if}
-            {#key `${selected}:${revision}`}<MilkdownEditor bind:this={readonlyEditor} readonly value={draft.content} onChange={() => {}} onReminder={draft.lifecycle === 'active' ? () => (reminderOpen = true) : undefined} />{/key}
+            {#key `${selected}:${revision}`}<MilkdownEditor editorShortcuts={appSettings.editorShortcuts} bind:this={readonlyEditor} readonly value={draft.content} onChange={() => {}} onReminder={draft.lifecycle === 'active' ? () => (reminderOpen = true) : undefined} />{/key}
           </div>
         {/if}
       {:else}
@@ -1528,6 +1565,7 @@
         <button role="menuitem" onclick={() => { const id = ctxNote.id; ctxMenu = null; void run(() => desktop(id)); }}><Monitor size={14} />{ctxNote.placement === 'desktop' ? '定位桌面窗口' : '放到桌面'}</button>
         <button role="menuitem" onclick={() => { const id = ctxNote.id; ctxMenu = null; void run(() => toggleStar(id)); }}><Star size={14} />{ctxNote.starredAt ? '取消列表收藏' : '列表收藏'}</button>
         <button role="menuitem" onclick={() => { const id = ctxNote.id; ctxMenu = null; void copyNoteMarkdown(id); }}><Copy size={14} />复制 Markdown</button>
+        <button role="menuitem" onclick={() => { const id = ctxNote.id; ctxMenu = null; void copyForAI(id); }}><Copy size={14} />带上下文复制给 AI</button>
         <button role="menuitem" onclick={() => { const id = ctxNote.id; ctxMenu = null; void run(() => duplicateNote(id)); }}><CopyPlus size={14} />复制副本</button>
         <hr aria-hidden="true" />
         <button role="menuitem" onclick={() => { const id = ctxNote.id; ctxMenu = null; void run(() => operation('archive', id)); }}><Archive size={14} />归档</button>
@@ -1595,6 +1633,7 @@
   :global([data-center-shadow="light"]) main { box-shadow: inset 0 0 0 1px var(--border); }
 
   aside { grid-column: 1; grid-row: 1; min-width: 0; min-height: 0; overflow: hidden; display: block; background: var(--surface-muted); border-right: 1px solid var(--hairline); }
+  .pending-reviews { margin: 2px 10px; padding: 6px; color: var(--accent); background: var(--accent-soft); border-radius: var(--px-radius); font-size: 12px; }
   .side-inner { width: var(--list-w, 230px); height: 100%; display: flex; flex-direction: column; }
   .titlebar-space { height: 36px; flex: 0 0 auto; }
 
@@ -1772,6 +1811,8 @@
   .menu button:hover { background: var(--fill-strong); }
   .menu button:active { transform: none; }
   .menu button :global(svg) { flex: 0 0 auto; color: var(--muted); }
+  .more-menu { max-height: 62vh; overflow: auto; }
+  .more-menu .menu-hint { overflow-wrap: anywhere; }
   .menu button.danger :global(svg) { color: currentColor; }
   .menu hr { margin: 4px 6px; border: 0; border-top: 1px solid var(--hairline); }
 

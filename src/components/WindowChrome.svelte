@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { AIMenu } from "$lib/inlineAI";
   import { CircleAlert, Maximize2, Minimize2, GripVertical } from "lucide-svelte";
   import type { Window } from "@tauri-apps/api/window";
   type ResizeDirection = Parameters<Window["startResizeDragging"]>[0];
@@ -40,6 +41,8 @@
     onOpenNotes: () => void;
     onOpenTemplates: () => void;
     onCopy?: () => void;
+    ai?: AIMenu;
+    onCopyAI?: () => void;
     onExport: () => void;
     /** Opens the native color menu (never clipped by the small window). */
     onPickColor: () => void;
@@ -67,7 +70,7 @@
     children: import("svelte").Snippet;
   };
   let { disabled = false, revealed = false, glass = false, faded = false, ghost = false, collapsed = false, dockedSide, freeze, opening = false, transitioning = false, reversible = false, title, displayHeading, status, saving, sourceMode, settings,
-    onTitleChange, onOpacityChange, onTogglePin, onToggleSource, onOpenNotes, onOpenTemplates, onCopy, onExport, onPickColor,
+    onTitleChange, onOpacityChange, onTogglePin, onToggleSource, onOpenNotes, onOpenTemplates, onCopy, ai, onCopyAI, onExport, onPickColor,
     onDelete, onQuit, onToggleCollapsed = () => {}, onNewNote, onArchive, onReturn, onHover, onReminder, onMoveCompletedBottom, onRolloverTasks, onCompleteAll, onDock, onGhost, locating=false, edgeHint = '', edgeOverflow = 0, taskProgress, reminderDue = false, onStartDrag, onStartResize, children }: Props = $props();
   let visibleStatus = $state(false);
   const statusIsError = $derived(/失败|错误|无法|不能/.test(status));
@@ -238,7 +241,7 @@
         </button>
         {#if !collapsed}
           <Toolbar disabled={transitioning} {onPickColor} {sourceMode} opacity={settings.opacity} {onOpacityChange} {onToggleSource} {onOpenNotes}
-            {onOpenTemplates} {onCopy} {onExport} {onDelete} {onQuit} {onNewNote} {onArchive} {onReturn} {onReminder} {onMoveCompletedBottom} {onRolloverTasks} {onCompleteAll} {onDock} {onGhost} />
+            {onOpenTemplates} {onCopy} {ai} {onCopyAI} {onExport} {onDelete} {onQuit} {onNewNote} {onArchive} {onReturn} {onReminder} {onMoveCompletedBottom} {onRolloverTasks} {onCompleteAll} {onDock} {onGhost} />
         {/if}
       </div>
     </header>

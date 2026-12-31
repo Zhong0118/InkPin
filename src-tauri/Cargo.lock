@@ -2694,11 +2694,14 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pinnote"
-version = "1.4.14"
+version = "1.5.0"
 dependencies = [
  "block2",
  "objc2-app-kit",
  "objc2-quartz-core",
+ "reqwest",
+ "rustls",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { ChevronLeft, ChevronRight, Monitor, Palette, Pencil, SlidersHorizontal, Folder, Archive, ArrowDownToLine, Bell, CheckCheck, Code2, Copy, CornerDownRight, Download, EyeOff, Ghost, LayoutTemplate, List, MoreHorizontal, PanelLeftClose, PanelRightClose, Plus, Trash2, Undo2 } from "lucide-svelte";
+  import type { AIMenu } from "$lib/inlineAI";
+  import { Sparkles, ChevronLeft, ChevronRight, Monitor, Palette, Pencil, SlidersHorizontal, Folder, Archive, ArrowDownToLine, Bell, CheckCheck, Code2, Copy, CornerDownRight, Download, EyeOff, Ghost, LayoutTemplate, List, MoreHorizontal, PanelLeftClose, PanelRightClose, Plus, Trash2, Undo2 } from "lucide-svelte";
   import { tick } from 'svelte';
   import { Menu, type MenuOptions } from '@tauri-apps/api/menu';
   import { LogicalPosition } from '@tauri-apps/api/dpi';
@@ -17,6 +18,8 @@
     onOpenNotes: () => void;
     onOpenTemplates: () => void;
     onCopy?: () => void;
+    ai?: AIMenu;
+    onCopyAI?: () => void;
     onExport: () => void;
     onDelete: () => void;
     onQuit: () => void;
@@ -32,7 +35,7 @@
   };
 
   let { disabled, sourceMode, onPickColor, opacity, onOpacityChange, onToggleSource, onOpenNotes,
-    onOpenTemplates, onCopy, onExport, onDelete, onQuit, onNewNote, onArchive, onReturn, onReminder, onMoveCompletedBottom, onRolloverTasks, onCompleteAll, onDock, onGhost }: Props = $props();
+    onOpenTemplates, onCopy, ai, onCopyAI, onExport, onDelete, onQuit, onNewNote, onArchive, onReturn, onReminder, onMoveCompletedBottom, onRolloverTasks, onCompleteAll, onDock, onGhost }: Props = $props();
   let open = $state(false);
   let trigger = $state<HTMLButtonElement>();
   let nativeOpen = $state(false);
@@ -62,6 +65,8 @@
       ...(onGhost ? [{ label: '穿透参考模式', icon: Ghost, run: onGhost }] : []),
       { label: '隐藏窗口', icon: EyeOff, run: onQuit },
     ] },
+    ...(ai ? [{ label: 'AI 动作', icon: Sparkles, items: ai.items.map(item => ({ ...item, icon: Sparkles })) }] : []),
+    ...(onCopyAI ? [{ label: ai ? '带上下文复制给 AI' : '带上下文复制', icon: Copy, run: onCopyAI }] : []),
     ...(onCopy ? [{ label: '复制正文', icon: Copy, run: onCopy }] : []),
     { label: '导出 Markdown…', icon: Download, run: onExport },
     ...(onReturn ? [{ label: '收回中心', icon: Undo2, run: onReturn }] : []),
@@ -126,7 +131,9 @@
               label: '不透明度…', icon: SlidersHorizontal,
               run: () => { section = '外观'; open = true; void navigate(section); },
             }));
-            items.push({ text: action.label, items: children });
+            if (action.label === 'AI 动作' && ai) {
+              items.push({ text: action.label, items: [{ text: ai.hint, enabled: false }, ...children] });
+            } else items.push({ text: action.label, items: children });
           } else items.push(item(action));
         }
         const rect = trigger.getBoundingClientRect();
@@ -154,6 +161,7 @@
         <button class="back" type="button" role="menuitem" aria-label="返回便签菜单" onclick={() => navigate('')}>
           <ChevronLeft size={14} />{group.label}
         </button>
+        {#if group.label === 'AI 动作' && ai}<small style="display:block;padding:4px 8px;overflow-wrap:anywhere">{ai.hint}</small>{/if}
         <hr />
       {/if}
       {#if showOpacity}

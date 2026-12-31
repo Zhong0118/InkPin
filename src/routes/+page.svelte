@@ -2,6 +2,10 @@
   import { createQuitGuard } from "$lib/quitGuard";
   import { shortTime } from "$lib/excerpt";
   import { noteOperation, hasLocalEdits, discardPendingSave, markEdited, markSettled, classifyChange, onNoteConflict, onSlowSave, keepLocalVersion, takeRemoteVersion, NoteConflictError } from '$lib/notesStore';
+  import { copyAIContext } from '$lib/aiContext';
+  import InlineAI from '../components/InlineAI.svelte';
+  import { aiMenu, aiStatus } from '$lib/inlineAI';
+  import ReviewBanner from '../components/ReviewBanner.svelte';
   import DraftBanner from '../components/DraftBanner.svelte';
   import { edgeTarget, edgeLayout, edgePlacement, dockedEditorBounds } from '$lib/edgeQueue';
   import { reconcileDesktopTakeover, releaseCenterEditor } from '$lib/editorHandoff';
@@ -123,6 +127,8 @@
   let initialization: Promise<void>;
   let editor = $state<MilkdownEditor>();
   let sourceEditor = $state<SourceEditor>();
+  let inlineAI = $state<InlineAI>();
+  const ai = $derived(ready && !note.window.collapsed && !transitioning ? aiMenu($aiStatus, (action, target) => void inlineAI?.run(action, target)) : undefined);
   let glassLevel = $state(0);
   let windowFocused = $state(true);
   let pointerInside = $state(false);
@@ -252,7 +258,7 @@
       const payload = await receiveNoteChange(event.payload);
       if (!payload) return;
       if (payload.id === note.id && ready && payload.op !== 'focus') {
-        if(payload.op==='appearance'&&payload.note){const {theme,customColor,opacity,alwaysOnTop}=payload.note;note={...note,theme,customColor,opacity,alwaysOnTop};return;}
+        if(payload.op==='appearance'&&payload.note){const {theme,customColor,opacity,alwaysOnTop,tags,starredAt}=payload.note;note={...note,theme,customColor,opacity,alwaysOnTop,tags,starredAt};return;}
         if (!payload.note || payload.note.lifecycle !== 'active' || payload.note.placement !== 'desktop') {
           editor?.flush();
           // Archived, trashed or taken back elsewhere while typing: the note can no longer take
@@ -653,6 +659,13 @@
     }
   }
 
+  async function copyForAI() {
+    try {
+      await copyAIContext(note.id, ime.assertReady, () => editor?.flush());
+      status = '已复制便签和 AI 写回上下文';
+    } catch (e) { status = `未复制：${errorText(e)}`; }
+  }
+
   async function copyContent() {
     editor?.flush();
     try {
@@ -1004,6 +1017,9 @@
     if (event.isComposing || event.keyCode === 229 || event.repeat) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
+
+    if (!mod || event.altKey || event.defaultPrevented) return;
+    if (event.shiftKey && key !== "g" && key !== "+" && key !== "=") return;
 
     if (mod && key === "f") {
       event.preventDefault();
@@ -1365,6 +1381,8 @@
     templatesOpen = true;
   }}
   onCopy={copyContent}
+  {ai}
+  onCopyAI={copyForAI}
   onExport={exportMarkdown}
   onPickColor={pickColor}
   onDelete={deleteCurrentNote}
@@ -1373,6 +1391,10 @@
   onStartResize={startResize}
 >
   {#if ready && editorAlive}
+    {#if !note.window.collapsed && !transitioning}
+      <InlineAI bind:this={inlineAI} {note} owner={'note-' + note.id} editor={sourceMode ? sourceEditor : editor} assertReady={ime.assertReady} />
+    {/if}
+    {#if !note.window.collapsed}<ReviewBanner noteId={note.id} />{/if}
     {#if !note.window.collapsed}<DraftBanner compact {conflict} error={saveError} busy={resolving} onKeepMine={() => void keepMine()} onTakeTheirs={() => void takeTheirs()} onRetry={() => void retrySave()} />{/if}
     {#if isDue(note.reminder)}
       <div class="reminder-due-bar" role="status">
@@ -1391,9 +1413,9 @@
     {#key `${note.id}-${editorRevision}`}
       <div style="display: contents" use:restoreBookmark={{ mark: note.window.collapsed || transitioning ? undefined : bookmark, done: () => (bookmark = undefined) }}>
       {#if sourceMode}
-        <SourceEditor bind:this={sourceEditor} value={note.content} onChange={updateContent} />
+        <SourceEditor editorShortcuts={globalSettings.editorShortcuts} bind:this={sourceEditor} value={note.content} onChange={updateContent} />
       {:else}
-        <MilkdownEditor bind:this={editor} initialPosition={richPosition(bookmark)} value={note.content} onChange={updateContent} onEdit={()=>markEdited(note.id)} onSettled={()=>markSettled(note.id)} onReminder={()=>reminderOpen=true} onArchive={()=>lifecycle(note.id,'archive')}/>
+        <MilkdownEditor editorShortcuts={globalSettings.editorShortcuts} bind:this={editor} {ai} initialPosition={richPosition(bookmark)} value={note.content} onChange={updateContent} onEdit={()=>markEdited(note.id)} onSettled={()=>markSettled(note.id)} onReminder={()=>reminderOpen=true} onArchive={()=>lifecycle(note.id,'archive')}/>
       {/if}
       </div>
     {/key}
