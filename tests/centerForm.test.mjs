@@ -119,11 +119,11 @@ export class WebviewWindow {
 }`);
 let form = compileModule(esm('centerForm.svelte.ts'), { generate: 'client', filename: 'centerForm.svelte.js' }).js.code;
 writeFileSync(`${out}/centerForm.mjs`, form);
-const { CenterForm, createCenterStartupGate, createDesktopRestoreQueue, reportMainWindowReady, restoreCenterStartup } = await import(pathToFileURL(`${out}/centerForm.mjs`).href);
+const { CenterForm, createCenterActionQueue, createCenterStartupGate, createDesktopRestoreQueue, reportMainWindowReady, restoreCenterStartup } = await import(pathToFileURL(`${out}/centerForm.mjs`).href);
 
 const work = { position: { x: 0, y: 25 }, size: { width: 1512, height: 957 } };
 const second = { position: { x: 1512, y: 0 }, size: { width: 1920, height: 1080 } };
-function setup({ monitors = [work], persist = async () => {}, dockExists = true } = {}) {
+function setup({ monitors = [work], persist = async () => {}, dockExists = true, canTransition } = {}) {
   const store = new Map();
   globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
   const native = globalThis.native = {
@@ -138,7 +138,7 @@ function setup({ monitors = [work], persist = async () => {}, dockExists = true 
     },
   };
   const statuses = [];
-  const form = new CenterForm({ persist, notes: () => [], title: () => '', status: s => statuses.push(s), edgeSnap: () => true });
+  const form = new CenterForm({ persist, notes: () => [], title: () => '', status: s => statuses.push(s), edgeSnap: () => true, canTransition });
   form.normal = { x: 300, y: 200, width: 900, height: 600, scaleFactor: 1 };
   return { form, native, statuses };
 }
@@ -681,4 +681,251 @@ test('desktop restore queue resumes only remaining notes after quit cancel or fa
   await queue3.resume();
   assert.deepEqual(openedHidden, []);
   assert.equal(queue3.finished, true);
+});
+
+test('external reopen arriving mid-collapse reconciles back to window mode and hides the dock handle', async () => {
+  const { form, native } = setup();
+  let resumeFade;
+  native.animateDelay = async (o) => {
+    if (o.alpha === 0 && o.duration > 0) {
+      await new Promise(resolve => { resumeFade = resolve; });
+    }
+  };
+
+  const collapsing = form.collapse(form.dock.side);
+  await tick();
+  await tick();
+  // Simulate tray/Reopen showing and focusing Center mid-collapse fade.
+  native.visible = true;
+  void form.adoptShown();
+  resumeFade();
+  await collapsing;
+
+  assert.equal(form.mode, 'window');
+  assert.equal(native.visible, true);
+  assert.equal(native.dockVisible, false);
+});
+
+test('explicit external reveal during persist reconciles, while a pre-hide focus event does not bounce close-to-edge', async () => {
+  // 1. Explicit center-reveal-requested during persist still reconciles back to window mode.
+  let resumePersist;
+  const first = setup({ persist: () => new Promise(resolve => { resumePersist = resolve; }) });
+  const c1 = first.form.collapse(first.form.dock.side);
+  await tick();
+  void first.form.adoptShown(true);
+  resumePersist();
+  await c1;
+  assert.equal(first.form.mode, 'window');
+  assert.equal(first.native.visible, true);
+  assert.equal(first.native.dockVisible, false);
+
+  // 2. Stale focus event (e.g. clicking X on an unfocused window on Windows) arriving during persist does not cancel collapse.
+  let resumePersist2;
+  const second = setup({ persist: () => new Promise(resolve => { resumePersist2 = resolve; }) });
+  const c2 = second.form.collapse(second.form.dock.side);
+  await tick();
+  void second.form.adoptShown(false);
+  resumePersist2();
+  await c2;
+  assert.equal(second.form.mode, 'handle');
+  assert.equal(second.native.visible, false);
+  assert.equal(second.native.dockVisible, true);
+});
+
+test('animation failure mid-collapse restores the full normal frame instead of leaving the shrunk morph size', async () => {
+  const { form, native, statuses } = setup();
+  let failedOnce = false;
+  native.animateDelay = async (o) => {
+    if (!failedOnce && o.alpha === 0 && o.duration > 0) {
+      failedOnce = true;
+      // Simulate the window already having shrunk toward the handle before animation throws.
+      native.frame = { x: 1400, y: 700, width: 198, height: 132 };
+      throw new Error('native animation failed');
+    }
+  };
+
+  await form.collapse('right');
+  assert.equal(form.mode, 'window');
+  assert.equal(native.visible, true);
+  assert.equal(native.dockVisible, false);
+  assert.deepEqual(
+    [native.frame.x, native.frame.y, native.frame.width, native.frame.height],
+    [300, 200, 900, 600],
+    'full normal frame is restored after transition failure',
+  );
+  assert.match(statuses.at(-1), /窗口切换失败/);
+});
+
+test('close-to-edge saves once, aborts during shutdown, and is idempotent when already docked on that side', async () => {
+  let saves = 0;
+  let allowed = false;
+  const { form, native } = setup({
+    persist: async () => { saves += 1; },
+    canTransition: () => allowed,
+  });
+
+  // Blocked while shutting down / updating.
+  await form.collapse(form.dock.side);
+  assert.equal(form.mode, 'window');
+  assert.equal(saves, 0);
+
+  // Normal close-to-edge persists once and docks to the remembered side.
+  allowed = true;
+  await form.collapse(form.dock.side);
+  assert.equal(form.mode, 'handle');
+  assert.equal(saves, 1);
+  assert.equal(native.visible, false);
+  assert.equal(native.dockVisible, true);
+
+  // Second close-to-edge on the same side is a no-op and does not re-persist.
+  await form.collapse(form.dock.side);
+  assert.equal(form.mode, 'handle');
+  assert.equal(saves, 1);
+});
+
+test('collapse and collapseToBar abort and clean up dock proxy when shutdown starts during dock creation', async () => {
+  for (const kind of ['handle', 'bar']) {
+    let allowed = true;
+    const { form, native } = setup({
+      dockExists: false,
+      canTransition: () => allowed,
+    });
+    const collapsing = kind === 'handle' ? form.collapse(form.dock.side) : form.collapseToBar();
+    await tick();
+    await tick();
+    assert.equal(native.createdDocks.length, 1);
+    assert.equal(native.dockVisible, false);
+
+    // Shutdown starts while waiting for center-dock-hello.
+    allowed = false;
+    native.fire('center-dock-hello');
+    await collapsing;
+
+    assert.equal(form.mode, 'window', `${kind}: stays in window mode on shutdown`);
+    assert.equal(native.visible, true, `${kind}: never hides Center once shutdown begins`);
+    assert.equal(native.dockVisible, false, `${kind}: hides any dock proxy shown before abort`);
+  }
+});
+
+test('startup restore interrupted before or during handle collapse resumes handle restoration after quit cancel', async () => {
+  // 1. Shutdown already active before restore('handle') runs.
+  let shuttingDown = true;
+  const first = setup({ canTransition: () => !shuttingDown });
+  first.native.visible = false;
+  first.form.mode = 'handle';
+  const gate1 = createCenterStartupGate({
+    isHidden: () => false,
+    form: first.form,
+    showWindow: async () => { first.native.visible = true; },
+    markReady: async () => false,
+    shouldStop: () => shuttingDown,
+  });
+
+  await gate1.restore('handle');
+  assert.equal(first.form.mode, 'handle');
+  assert.equal(first.native.visible, false);
+  assert.equal(first.native.dockVisible, false);
+
+  shuttingDown = false;
+  const resumed1 = await gate1.resume();
+  assert.deepEqual(resumed1, { reported: true, pendingReveal: false });
+  assert.equal(first.form.mode, 'handle');
+  assert.equal(first.native.dockVisible, true, 'handle is restored once quit is cancelled');
+
+  // 2. Shutdown begins mid-collapse while waiting for dock handshake.
+  let shuttingDown2 = false;
+  const second = setup({ dockExists: false, canTransition: () => !shuttingDown2 });
+  second.native.visible = false;
+  second.form.mode = 'handle';
+  const gate2 = createCenterStartupGate({
+    isHidden: () => false,
+    form: second.form,
+    showWindow: async () => { second.native.visible = true; },
+    markReady: async () => false,
+    shouldStop: () => shuttingDown2,
+  });
+
+  const restoring2 = gate2.restore('handle');
+  await tick();
+  await tick();
+  shuttingDown2 = true;
+  second.native.fire('center-dock-hello');
+  await restoring2;
+  assert.equal(second.native.dockVisible, false);
+  assert.equal(second.form.mode, 'handle', 'session mode stays preserved when collapse aborts');
+
+  shuttingDown2 = false;
+  const resumed2 = await gate2.resume();
+  assert.deepEqual(resumed2, { reported: true, pendingReveal: false });
+  assert.equal(second.form.mode, 'handle');
+  assert.equal(second.native.dockVisible, true, 'handle is restored cleanly after mid-collapse abort');
+});
+
+test('action queue serializes tray New Note, Open Note, and Settings arriving mid-collapse and cancels queued close on reopen', async () => {
+  for (const kind of ['newNote', 'openNote', 'settings']) {
+    const { form, native } = setup({ dockExists: false });
+    const events = [];
+    let settingsOpen = false;
+    const queue = createCenterActionQueue({ canRun: () => true });
+
+    const closing = queue.queueClose(() => form.collapse(form.dock.side));
+    await tick();
+    await tick();
+    assert.equal(queue.busy, true);
+    assert.equal(native.createdDocks.length, 1);
+
+    // Tray action arrives while close-to-edge is still awaiting center-dock-hello.
+    void queue.queueReopen(async () => {
+      if (form.mode !== 'window') await form.expand();
+      if (kind === 'settings') settingsOpen = true;
+      events.push(kind);
+    });
+
+    native.fire('center-dock-hello');
+    await closing;
+
+    assert.deepEqual(events, [kind], `${kind}: queued reopen action executes after collapse`);
+    assert.equal(form.mode, 'window', `${kind}: Center expands back to window mode`);
+    assert.equal(native.visible, true, `${kind}: Center is visible, never hidden behind collapse`);
+    assert.equal(native.dockVisible, false, `${kind}: edge handle is hidden after expansion`);
+    if (kind === 'settings') assert.equal(settingsOpen, true);
+  }
+
+  // Multiple distinct reopen requests during one active collapse run in FIFO order without dropping earlier ones.
+  const multi = setup({ dockExists: false });
+  const multiQueue = createCenterActionQueue({ canRun: () => true });
+  const order = [];
+  let multiSettings = false;
+  const multiClosing = multiQueue.queueClose(() => multi.form.collapse(multi.form.dock.side));
+  await tick();
+  await tick();
+  void multiQueue.queueReopen(async () => {
+    if (multi.form.mode !== 'window') await multi.form.expand();
+    order.push('newNote');
+  });
+  void multiQueue.queueReopen(async () => {
+    if (multi.form.mode !== 'window') await multi.form.expand();
+    multiSettings = true;
+    order.push('settings');
+  });
+  multi.native.fire('center-dock-hello');
+  await multiClosing;
+  assert.deepEqual(order, ['newNote', 'settings']);
+  assert.equal(multiSettings, true);
+  assert.equal(multi.form.mode, 'window');
+  assert.equal(multi.native.visible, true);
+  assert.equal(multi.native.dockVisible, false);
+
+  // Explicit reopen cancels a queued close while an earlier run() action is busy.
+  const { form, native } = setup();
+  const queue = createCenterActionQueue({ canRun: () => true });
+  let finishSelect;
+  const selecting = queue.run(() => new Promise(resolve => { finishSelect = resolve; }));
+  void queue.queueClose(() => form.collapse(form.dock.side));
+  queue.cancelPendingClose();
+  finishSelect();
+  await selecting;
+  assert.equal(form.mode, 'window');
+  assert.equal(native.visible, true);
+  assert.equal(native.dockVisible, false);
 });

@@ -37,10 +37,23 @@ function setup() {
       clearTimeout(id) { timers.delete(id); },
       require(name) {
         if (name === './windowCommand') return load(label, 'windowCommand');
+        if (name === './windowVisibility') return load(label, 'windowVisibility');
         if (name === '@tauri-apps/api/core') return {
           async invoke(cmd, args) { return invokeHandler(cmd, args); },
         };
         if (name === '@tauri-apps/api/window') return { getCurrentWindow: () => ({ label }) };
+        if (name === '@tauri-apps/api/webviewWindow') return {
+          WebviewWindow: {
+            async getByLabel(target) {
+              return target === 'main' ? {
+                label: 'main',
+                async show() { sent.push({ fallback: 'show', target }); },
+                async hide() { sent.push({ fallback: 'hide', target }); },
+                async setFocus() { sent.push({ fallback: 'focus', target }); },
+              } : null;
+            },
+          },
+        };
         if (name === '@tauri-apps/api/event') return {
           async listen(event, handler, options) {
             const target = typeof options?.target === 'string' ? options.target : options?.target?.label;
@@ -269,6 +282,39 @@ test('showNativeWindow and hideNativeWindow use atomic native commands and fall 
 
   bus.onInvoke(async () => { throw new Error('native window error'); });
   await assert.rejects(mod.showNativeWindow(win, true), /native window error/);
+
+  // Real Rust errors containing "not found" (e.g. missing window label) must NOT trigger JS fallback.
+  trace.length = 0;
+  bus.onInvoke(async () => { throw new Error('Window `main` not found'); });
+  await assert.rejects(mod.showNativeWindow(win, true), /Window `main` not found/);
+  assert.deepEqual(trace, []);
+
+  // Missing Tauri command errors DO fall back cleanly for browser mocks.
+  bus.onInvoke(async () => { throw new Error('Command show_native_window not found'); });
+  await mod.showNativeWindow(win, true);
+  assert.deepEqual(trace, ['fallback:show', 'fallback:focus']);
+});
+
+test('openCenter uses show_center_window, propagates native errors, and falls back only when command is unavailable', async () => {
+  const bus = setup(), mod = bus.load('note-1', 'centerWindow');
+  const calls = [];
+
+  bus.onInvoke(async cmd => { calls.push(cmd); return true; });
+  await mod.openCenter();
+  assert.deepEqual(calls, ['show_center_window']);
+
+  bus.onInvoke(async () => { throw new Error('IPC channel closed'); });
+  await assert.rejects(mod.openCenter(), /IPC channel closed/);
+
+  calls.length = 0;
+  bus.sent.length = 0;
+  bus.onInvoke(async cmd => {
+    calls.push(cmd);
+    if (cmd === 'show_center_window') throw new Error('Command show_center_window not found');
+    return true;
+  });
+  await mod.openCenter();
+  assert.deepEqual(calls, ['show_center_window', 'show_native_window']);
 });
 
 test('waitForWindowCreated resolves, rejects on error, and times out while cleaning up both listeners', async () => {

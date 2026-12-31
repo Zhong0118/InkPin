@@ -26,6 +26,8 @@ export type CenterFormHost = {
   title: () => string;
   status: (text: string) => void;
   edgeSnap: () => boolean;
+  /** Optional guard to abort queued window transitions once shutdown/update begins. */
+  canTransition?: () => boolean;
   /**
    * Hold the page at `size` (CSS px) and scale it, so a shrinking or growing window shows the
    * whole page scaled instead of reflowing it. `ms` 0 applies at once; `null` lets it go.
@@ -245,6 +247,11 @@ export class CenterForm {
 
   // ---- transitions ----
   #next: (() => Promise<void>) | undefined;
+  #transition: 'collapse' | 'expand' | 'adopt' | null = null;
+  #hiding = false;
+  #aborted = false;
+  /** True when the most recent transition exited early because `canTransition()` returned false. */
+  get aborted() { return this.#aborted; }
   /** One transition at a time; a request made meanwhile replaces any older queued one,
    * so rapid clicks settle on the latest intent instead of replaying every step. */
   async #run(step: () => Promise<void>) {
@@ -252,12 +259,22 @@ export class CenterForm {
     this.#busy = true;
     try {
       for (let current: (() => Promise<void>) | undefined = step; current; current = this.#next, this.#next = undefined) {
+        this.#aborted = false;
         try { await current(); }
         catch (error) {
           this.host.status(`窗口切换失败：${error}`);
+          if (this.normal) {
+            const displays = await this.displays().catch(() => []);
+            const target = displays.length ? restoreFrame(this.normal, this.normal, displays) : this.normal;
+            await getCurrentWindow().setMinSize(new LogicalSize(CENTER_WINDOW_MIN.width, CENTER_WINDOW_MIN.height)).catch(() => {});
+            await this.applyOuter(target).catch(() => {});
+          }
           if (mac) await animateWindow({ alpha: 1, duration: 0 }).catch(() => {});
           await showNativeWindow(getCurrentWindow()).catch(() => {}); await this.#hideDock().catch(() => {});
           this.mode = 'window';
+        } finally {
+          this.#transition = null;
+          this.#hiding = false;
         }
       }
     } finally { this.#busy = false; this.save(); }
@@ -268,6 +285,8 @@ export class CenterForm {
    */
   collapse(side?: CenterSide, pointer?: Pointer, normal?: Bounds, dock?: CenterDock) {
     return this.#run(async () => {
+      if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
+      this.#transition = 'collapse';
       if (this.mode === 'handle' && side && side !== this.dock.side) {
         this.dock = { ...this.dock, side };
         await this.#showDock('handle', await this.handleFrame());
@@ -275,6 +294,7 @@ export class CenterForm {
       }
       if (this.mode !== 'window') return;
       if (!await this.#saved()) return;
+      if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
       const current = (await this.readOuter()).bounds;
       const displays = await this.displays();
       const keep = restoreFrame(normal, current, displays);
@@ -283,7 +303,14 @@ export class CenterForm {
       this.dock = dock ?? (pointer ? dockAt(pointer, nextSide, displays)
         : { ...this.dock, side: nextSide, display: dockAt({ x: current.x + current.width * current.scaleFactor / 2, y: current.y }, nextSide, displays).display });
       const handle = await this.handleFrame();
+      if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
       await this.#showDock('handle', handle);
+      if (this.host.canTransition && !this.host.canTransition()) {
+        this.#aborted = true;
+        await this.#hideDock().catch(() => {});
+        return;
+      }
+      this.#hiding = true;
       await this.#hideFaded(current, keep, nextSide, handle);
       this.mode = 'handle';
       this.host.status('已收起到边缘 · 点击把手恢复');
@@ -291,13 +318,23 @@ export class CenterForm {
   }
   collapseToBar() {
     return this.#run(async () => {
+      if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
+      this.#transition = 'collapse';
       if (this.mode !== 'window') return;
       if (!await this.#saved()) return;
+      if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
       const current = (await this.readOuter()).bounds;
       const displays = await this.displays();
       this.normal = restoreFrame(current, current, displays);
       const bar = barBounds(current, displays);
+      if (this.host.canTransition && !this.host.canTransition()) { this.#aborted = true; return; }
       await this.#showDock('bar', bar);
+      if (this.host.canTransition && !this.host.canTransition()) {
+        this.#aborted = true;
+        await this.#hideDock().catch(() => {});
+        return;
+      }
+      this.#hiding = true;
       await this.#hideFaded(current, this.normal, 'up', bar);
       this.mode = 'bar';
       this.host.status('已收起为条 · 点击条恢复');
@@ -318,6 +355,7 @@ export class CenterForm {
   /** Restore the remembered normal frame from the handle or strip. */
   expand() {
     return this.#run(async () => {
+      this.#transition = 'expand';
       if (this.mode === 'window') { await showNativeWindow(getCurrentWindow(), true); return; }
       const from = this.mode;
       const displays = await this.displays();
@@ -332,16 +370,30 @@ export class CenterForm {
       this.host.status('已恢复便签中心');
     });
   }
-  /** Shown from outside (tray, relaunch) while collapsed: the hidden frame is already normal. */
-  async adoptShown() {
-    if (this.#busy || this.#detaching || this.mode === 'window') return;
+  /** Shown from outside (tray, relaunch, Reopen) while collapsed or mid-collapse: reconcile to window mode. */
+  async adoptShown(fromExternalReveal = false) {
+    if (this.#detaching) return;
+    if (this.#busy) {
+      if (fromExternalReveal || (this.#transition === 'collapse' && this.#hiding)) {
+        this.#next = () => this.#adoptNow();
+      }
+      return;
+    }
+    if (this.mode === 'window') return;
+    return this.#run(() => this.#adoptNow());
+  }
+  async #adoptNow() {
+    if (this.mode === 'window') return;
+    this.#transition = 'adopt';
     this.mode = 'window';
     if (mac) await animateWindow({ alpha: 1, duration: 0 }).catch(() => {});
     // A display may have gone while hidden: pull the frame back onto one.
     const displays = await this.displays();
     const { bounds } = await this.readOuter();
     if (!validWindow(bounds, displays)) await this.applyOuter(restoreFrame(this.normal, bounds, displays));
-    await this.#hideDock(); this.save();
+    await showNativeWindow(getCurrentWindow(), true);
+    await this.#hideDock();
+    this.save();
   }
   async setPinned(next: boolean) {
     const previous = this.pinned;
@@ -506,7 +558,7 @@ export async function reportMainWindowReady(
 
 export type CenterStartupGateOptions = {
   isHidden: () => boolean | undefined;
-  form: Pick<CenterForm, 'mode' | 'dock' | 'normal' | 'collapse' | 'collapseToBar' | 'expand'>;
+  form: Pick<CenterForm, 'mode' | 'dock' | 'normal' | 'collapse' | 'collapseToBar' | 'expand'> & { aborted?: boolean };
   showWindow: () => Promise<void>;
   markReady: () => Promise<boolean>;
   readyAttempts?: number;
@@ -525,9 +577,30 @@ export type CenterStartupGateOptions = {
 export function createCenterStartupGate(options: CenterStartupGateOptions) {
   let restored = false;
   let dockRestored = false;
+  let pendingInitialForm: CenterMode | null = null;
   let reported = false;
   let deferredReveal = false;
   let inFlight: Promise<{ reported: boolean; pendingReveal: boolean }> | null = null;
+
+  const applyInitialForm = async (collapsed: CenterMode) => {
+    if (options.shouldStop?.()) {
+      pendingInitialForm = collapsed;
+      return false;
+    }
+    const previousMode = options.form.mode;
+    options.form.mode = 'window';
+    if (collapsed === 'handle') await options.form.collapse(options.form.dock.side, undefined, options.form.normal);
+    else if (collapsed === 'bar') await options.form.collapseToBar();
+    else await options.showWindow();
+    const currentMode = options.form.mode as CenterMode;
+    if (collapsed !== 'window' && currentMode !== collapsed && (options.shouldStop?.() || options.form.aborted)) {
+      options.form.mode = previousMode;
+      pendingInitialForm = collapsed;
+      return false;
+    }
+    dockRestored = true;
+    return true;
+  };
 
   const revealIfAllowed = async () => {
     if (!deferredReveal || options.shouldStop?.()) return false;
@@ -545,6 +618,12 @@ export function createCenterStartupGate(options: CenterStartupGateOptions) {
     if (inFlight) return inFlight;
     inFlight = (async () => {
       if (options.shouldStop?.()) return { reported, pendingReveal: deferredReveal };
+      if (pendingInitialForm != null) {
+        const nextForm = pendingInitialForm;
+        pendingInitialForm = null;
+        const applied = await applyInitialForm(nextForm);
+        if (!applied || options.shouldStop?.()) return { reported, pendingReveal: deferredReveal };
+      }
       let pendingReveal = deferredReveal;
       if (!reported) {
         const result = await reportMainWindowReady(options.markReady, {
@@ -569,24 +648,19 @@ export function createCenterStartupGate(options: CenterStartupGateOptions) {
 
   return {
     async restore(collapsed: CenterMode) {
-      if (options.isHidden() === false) {
-        options.form.mode = 'window';
-        if (collapsed === 'handle') await options.form.collapse(options.form.dock.side, undefined, options.form.normal);
-        else if (collapsed === 'bar') await options.form.collapseToBar();
-        else await options.showWindow();
-        dockRestored = true;
-      }
+      if (options.isHidden() === false) pendingInitialForm = collapsed;
       restored = true;
       return reportAndReveal();
     },
     async recoverAfterError() {
+      pendingInitialForm = null;
       restored = true;
       if (options.isHidden() === false) deferredReveal = true;
       return reportAndReveal();
     },
     async resume() {
       if (inFlight) await inFlight.catch(() => undefined);
-      if (!restored || (reported && !deferredReveal) || options.shouldStop?.()) {
+      if (!restored || (pendingInitialForm == null && reported && !deferredReveal) || options.shouldStop?.()) {
         return { reported, pendingReveal: deferredReveal };
       }
       return reportAndReveal();
@@ -662,6 +736,93 @@ export function createDesktopRestoreQueue<T extends { id: string; lifecycle: str
       return drain();
     },
     get finished() { return finished; },
+  };
+}
+
+/**
+ * Serializes Center page actions with close-to-edge and explicit reopen requests (tray New Note,
+ * Open Note, Settings, clipboard note) so reopen requests arriving during an active collapse are
+ * never dropped or executed behind a hiding window.
+ */
+export function createCenterActionQueue(options: {
+  canRun?: () => boolean;
+  onBusyChange?: (busy: boolean) => void;
+  afterStep?: () => Promise<void>;
+  onError?: (error: unknown) => void;
+}) {
+  let busy = false;
+  let pendingClose: (() => Promise<void>) | null = null;
+  const pendingActions: (() => Promise<void>)[] = [];
+
+  const setBusy = (next: boolean) => {
+    busy = next;
+    options.onBusyChange?.(next);
+  };
+
+  const drain = async (first?: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      let current: (() => Promise<void>) | undefined = first ?? (async () => {});
+      while (current) {
+        try {
+          await current();
+          if (options.afterStep) await options.afterStep();
+        } catch (error) {
+          pendingClose = null;
+          options.onError?.(error);
+        }
+        if (options.canRun && !options.canRun()) {
+          pendingActions.length = 0;
+          pendingClose = null;
+          break;
+        }
+        if (pendingActions.length > 0) {
+          current = pendingActions.shift();
+        } else if (pendingClose) {
+          current = pendingClose;
+          pendingClose = null;
+        } else {
+          current = undefined;
+        }
+      }
+    } finally {
+      pendingActions.length = 0;
+      pendingClose = null;
+      setBusy(false);
+    }
+  };
+
+  return {
+    get busy() { return busy; },
+    run(action?: () => Promise<void>) {
+      return drain(action);
+    },
+    queueReopen(action: () => Promise<void>) {
+      if (options.canRun && !options.canRun()) return Promise.resolve();
+      pendingClose = null;
+      if (busy) {
+        pendingActions.push(action);
+        return Promise.resolve();
+      }
+      return drain(action);
+    },
+    queueClose(action: () => Promise<void>) {
+      if (options.canRun && !options.canRun()) return Promise.resolve();
+      pendingActions.length = 0;
+      if (busy) {
+        pendingClose = action;
+        return Promise.resolve();
+      }
+      return drain(action);
+    },
+    cancelPendingClose() {
+      pendingClose = null;
+    },
+    clearPending() {
+      pendingActions.length = 0;
+      pendingClose = null;
+    },
   };
 }
 

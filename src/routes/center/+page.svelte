@@ -11,7 +11,7 @@
   import { fitBounds } from '$lib/windowGeometry';
   import * as desktopCommands from '$lib/desktopNoteCommands';
   import { validWindow } from '$lib/centerLayout';
-  import { CenterForm, createCenterStartupGate, createDesktopRestoreQueue } from '$lib/centerForm.svelte';
+  import { CenterForm, createCenterActionQueue, createCenterStartupGate, createDesktopRestoreQueue } from '$lib/centerForm.svelte';
   import MilkdownEditor from '../../components/MilkdownEditor.svelte';
   import SourceEditor from '../../components/SourceEditor.svelte';
   import TemplateDialog from '../../components/TemplateDialog.svelte';
@@ -19,7 +19,7 @@
   import DraftBanner from '../../components/DraftBanner.svelte';
   import { openNoteWindow, findNoteWindow } from '$lib/noteWindows';
   import { openQuickCapture } from '$lib/quickWindow';
-  import { hideNativeWindow, requestWindowVisibility, showNativeWindow, shownDesktopNotes } from '$lib/windowVisibility';
+  import { requestWindowVisibility, showNativeWindow, shownDesktopNotes } from '$lib/windowVisibility';
   import { loadSettings, saveSettings, isMacPlatform, isNativeApp, shortcutLabel } from '$lib/settings';
   import { registerGlobalShortcuts, unregisterGlobalShortcuts } from '$lib/shortcuts';
   import CenterSettings from '../../components/CenterSettings.svelte';
@@ -173,21 +173,32 @@
     pendingSelection = id;
     if (!busy) void run();
   }
-  async function run(action?: () => Promise<void>) {
-    if (busy) return;
-    busy = true;
-    try {
-      if (action) await action();
-      if (pendingSelection) {
+  let shuttingDown = false;
+  const actionQueue = createCenterActionQueue({
+    canRun: () => !shuttingDown && !document.body.inert,
+    onBusyChange: next => { busy = next; },
+    afterStep: async () => {
+      if (!pendingSelection) return;
+      try {
         await select();
         if (narrow && selected === pendingSelection) sidebar = false;
+      } finally {
+        pendingSelection = '';
       }
-    } catch (e) {
-      status = errorText(e);
-    } finally {
+    },
+    onError: e => {
       pendingSelection = '';
-      busy = false;
-    }
+      status = errorText(e);
+    },
+  });
+  function closeToEdge() {
+    void actionQueue.queueClose(async () => {
+      if (shuttingDown || document.body.inert) return;
+      await form.collapse(form.dock.side);
+    });
+  }
+  function run(action?: () => Promise<void>) {
+    return actionQueue.run(action);
   }
   /** Save the open draft now (switch, handoff, window change, quit). A failure keeps the draft and throws. */
   async function persist() {
@@ -276,6 +287,7 @@
     autoFocusId = note.id;
     sourceMode = false;
     await saveNoteNow(note);
+    if (form.mode !== 'window') await form.expand();
     await select(note.id);
     if (filter === 'archived' || filter === 'trash') filter = 'active';
     await showNativeWindow(getCurrentWindow(), true);
@@ -711,7 +723,7 @@
     catch (e) { status = `主题未保存：${errorText(e)}`; }
   }
   let settingsCategory = $state<'appearance' | 'shortcuts'>('appearance');
-  async function openSettings(category: 'appearance' | 'shortcuts' = 'appearance') {
+  async function openSettingsNow(category: 'appearance' | 'shortcuts' = 'appearance') {
     settingsCategory = category;
     menu = false;
     ctxMenu = null;
@@ -719,6 +731,9 @@
     if (form.mode !== 'window') await form.expand();
     else await showNativeWindow(getCurrentWindow(), true);
     settingsOpen = true;
+  }
+  function openSettings(category: 'appearance' | 'shortcuts' = 'appearance') {
+    return actionQueue.queueReopen(() => openSettingsNow(category));
   }
   async function exportCurrent() {
     if (!draft) return;
@@ -795,7 +810,7 @@
     else if (key === 'w') {
       e.preventDefault();
       if (selected) void run(() => closeTab(selected));
-      else void run(async () => { await persist(); await hideNativeWindow(getCurrentWindow()); });
+      else closeToEdge();
     } else if (key === 's') { e.preventDefault(); if (draft) void exportCurrent(); }
     else if (key === 't') { e.preventDefault(); void form.setPinned(!form.pinned); }
     else if (key === '/') { e.preventDefault(); toggleSource(); }
@@ -868,6 +883,7 @@
     title: () => draft ? displayTitle(draft.title, draft.content) : (notes.length ? '' : '还没有便签'),
     status: text => (status = text),
     edgeSnap,
+    canTransition: () => !shuttingDown && !document.body.inert,
     morph,
   });
 
@@ -938,7 +954,8 @@
     let hidden: boolean | undefined = isNativeApp() ? undefined : false;
     let readyReported = false;
     let unmounted = false;
-    let shuttingDown = false;
+    shuttingDown = false;
+    actionQueue.clearPending();
     const readStartupHidden = async () => {
       if (hidden !== undefined) return hidden;
       try {
@@ -984,7 +1001,7 @@
       appSettings = await loadSettings(); trashDays = appSettings.trashDays; privacyMode = appSettings.behavior.hideFromCapture; showTabs = appSettings.behavior.showTabs;
       void invoke('set_capture_protection', { enabled: appSettings.behavior.hideFromCapture }).catch(() => undefined);
       void invoke<string[]>('list_ghost_notes').then(ids => { ghostIds = new Set(ids); }).catch(() => undefined);
-      const registered = await registerGlobalShortcuts(appSettings.shortcuts, { toggleWindow: toggleDesktop, newNote: () => void run(() => create()), quickCapture: () => void openQuickCapture() });
+      const registered = await registerGlobalShortcuts(appSettings.shortcuts, { toggleWindow: toggleDesktop, newNote: () => void actionQueue.queueReopen(() => create()), quickCapture: () => void openQuickCapture() });
       shortcutStatus = registered.ok || registered.cancelled ? '' : `全局快捷键注册失败：${registered.message}`;
       const session = restoreSession();
       const all = await form.displays();
@@ -1037,8 +1054,8 @@
     const stopConflict = onNoteConflict(id => { if (draft?.id === id) conflict = true; });
     const reminder = listen<{ note: PinNote; error?: string }>('reminder-due', async ({ payload }) => { await refresh(); status = payload.error ? `通知发送失败：${payload.error}` : `提醒：${displayTitle(payload.note.title, payload.note.content)}`; });
     const reminderError = listen<string>('reminder-error', e => { status = `提醒调度失败：${e.payload}`; });
-    const newNote = listen('new-note-requested', () => void run(() => create()));
-    const clipboardNote = listen('new-note-from-clipboard-requested', () => void run(createFromClipboard));
+    const newNote = listen('new-note-requested', () => void actionQueue.queueReopen(() => create()));
+    const clipboardNote = listen('new-note-from-clipboard-requested', () => void actionQueue.queueReopen(createFromClipboard));
     const dockAll = listen('dock-all-notes-requested', () => void run(dockAllDesktopNotes));
     const arrangeAll = listen('arrange-desktop-notes-requested', () => void run(arrangeDesktopNotes));
     const privacyToggle = listen('toggle-privacy-mode-requested', () => void togglePrivacyMode());
@@ -1050,7 +1067,7 @@
       else if (payload.id) next.delete(payload.id);
       ghostIds = next;
     });
-    const trayOpen = listen<{ id: string }>('open-note-requested', e => void run(() => openNoteFromTray(e.payload.id)));
+    const trayOpen = listen<{ id: string }>('open-note-requested', e => void actionQueue.queueReopen(() => openNoteFromTray(e.payload.id)));
     const release = listen<{ id: string }>('release-note-editor', async ({ payload }) => {
       const id = payload.id;
       try {
@@ -1074,8 +1091,15 @@
     });
     const dockHello = listen('center-dock-hello', () => void form.syncDock());
     const dockAction = listen<Parameters<CenterForm['dockAction']>[0]>('center-dock-action', ({ payload }) => {
-      if (payload.action === 'new') void run(async () => { await form.expand(); await create(); });
-      else void form.dockAction(payload);
+      if (payload.action === 'new') void actionQueue.queueReopen(async () => { await form.expand(); await create(); });
+      else {
+        if (payload.action === 'expand' || payload.action === 'detach') actionQueue.cancelPendingClose();
+        void form.dockAction(payload);
+      }
+    });
+    const centerReveal = listen('center-reveal-requested', () => {
+      actionQueue.cancelPendingClose();
+      void form.adoptShown(true);
     });
     const focus = getCurrentWindow().onFocusChanged(({ payload }) => {
       if (payload) void form.adoptShown();
@@ -1113,7 +1137,7 @@
       if (payload.behavior?.hideFromCapture !== appSettings.behavior.hideFromCapture) void invoke('set_capture_protection', { enabled: payload.behavior.hideFromCapture }).catch(() => undefined);
       appSettings = payload; trashDays = payload.trashDays; privacyMode = payload.behavior.hideFromCapture; showTabs = payload.behavior.showTabs;
       if (JSON.stringify(payload.shortcuts) === before) return;
-      const registered = await registerGlobalShortcuts(payload.shortcuts, { toggleWindow: toggleDesktop, newNote: () => void run(() => create()), quickCapture: () => void openQuickCapture() });
+      const registered = await registerGlobalShortcuts(payload.shortcuts, { toggleWindow: toggleDesktop, newNote: () => void actionQueue.queueReopen(() => create()), quickCapture: () => void openQuickCapture() });
       shortcutStatus = registered.ok || registered.cancelled ? '' : `全局快捷键注册失败（可能被其他应用占用）：${registered.message}`;
     });
     const stopAppearance = onAppearance((a, isDark) => {
@@ -1123,7 +1147,10 @@
       // undecorated shadow flag and triggers needless SWP_FRAMECHANGED churn.
       if (mac) void getCurrentWindow().setShadow(a.centerShadow === 'standard').catch(() => undefined);
     });
-    const close = getCurrentWindow().onCloseRequested(e => { e.preventDefault(); void run(async () => { await persist(); await hideNativeWindow(getCurrentWindow()); }); });
+    const close = getCurrentWindow().onCloseRequested(e => {
+      e.preventDefault();
+      closeToEdge();
+    });
     const resumeAfterQuitAbort = () => {
       shuttingDown = false;
       document.body.inert = false;
@@ -1138,6 +1165,7 @@
     async function saveForQuit(attempt: number) {
       if (!quitGuard.begin(attempt)) return;
       shuttingDown = true;
+      actionQueue.clearPending();
       document.body.inert = true;
       try { await setup; await persist(); await invoke('quit_save_complete', { success: true, attempt }); }
       catch (error) { if (quitGuard.isCurrent(attempt)) resumeAfterQuitAbort(); status = errorText(error); await invoke('quit_save_complete', { success: false, attempt }); }
@@ -1149,7 +1177,7 @@
     return () => {
       unmounted = true;
       desktopVisibility.then(fn => fn());
-      [changes, newNote, clipboardNote, dockAll, arrangeAll, privacyToggle, quickCaptureEvent, ghostChanged, trayOpen, toggle, settings, settingsChanged, close, quit, cancelled, failed, reminder, reminderError, agentOpen, release, dockHello, dockAction, focus, moved, resized, dragDrop].forEach(p => p.then(f => f()));
+      [changes, newNote, clipboardNote, dockAll, arrangeAll, privacyToggle, quickCaptureEvent, ghostChanged, trayOpen, toggle, settings, settingsChanged, close, quit, cancelled, failed, reminder, reminderError, agentOpen, release, dockHello, dockAction, centerReveal, focus, moved, resized, dragDrop].forEach(p => p.then(f => f()));
       void unregisterGlobalShortcuts(); clearTimeout(handoffTimer); clearInterval(displayTimer); clearInterval(clockTimer);
       window.removeEventListener('blur', staleHover); window.removeEventListener('pointermove', freshHover);
       stopAppearance(); stopConflict(); stopSaving();

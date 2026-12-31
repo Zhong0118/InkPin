@@ -104,8 +104,6 @@ struct QuitLock(Mutex<QuitState>);
 struct MainWindowState {
     ready: bool,
     pending_reveal: bool,
-    #[cfg(target_os = "macos")]
-    dock_visible: bool,
 }
 
 impl MainWindowState {
@@ -121,36 +119,12 @@ impl MainWindowState {
         self.ready = true;
         std::mem::take(&mut self.pending_reveal)
     }
-
-    #[cfg(target_os = "macos")]
-    fn set_dock_visible<E>(
-        &mut self,
-        show_in_dock: bool,
-        apply: impl FnOnce(bool) -> Result<(), E>,
-    ) -> Result<bool, E> {
-        if self.dock_visible == show_in_dock {
-            return Ok(false);
-        }
-        apply(show_in_dock)?;
-        self.dock_visible = show_in_dock;
-        Ok(true)
-    }
 }
 
 struct MainWindowLock(Mutex<MainWindowState>);
 
 fn should_ignore_relaunch(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--hidden")
-}
-
-#[cfg(target_os = "macos")]
-fn apply_macos_dock_policy(app: &AppHandle, show_in_dock: bool) -> tauri::Result<()> {
-    let policy = if show_in_dock {
-        tauri::ActivationPolicy::Regular
-    } else {
-        tauri::ActivationPolicy::Accessory
-    };
-    app.set_activation_policy(policy)
 }
 
 #[cfg(target_os = "windows")]
@@ -188,38 +162,9 @@ fn resolve_target_window(
     }
 }
 
-fn reveal_window_on_main(
-    app: &AppHandle,
-    window: &tauri::WebviewWindow,
-    focus: bool,
-) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let switched_dock = if window.label() == "main" {
-        let lock = app.state::<MainWindowLock>();
-        let mut state = lock
-            .0
-            .lock()
-            .map_err(|_| "Cannot lock main window state".to_string())?;
-        state
-            .set_dock_visible(true, |show| apply_macos_dock_policy(app, show))
-            .unwrap_or(false)
-    } else {
-        false
-    };
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
-
+fn reveal_window_on_main(window: &tauri::WebviewWindow, focus: bool) -> Result<(), String> {
     let _ = window.unminimize();
-    if let Err(err) = window.show() {
-        #[cfg(target_os = "macos")]
-        if switched_dock && !window.is_visible().unwrap_or(false) {
-            let lock = app.state::<MainWindowLock>();
-            if let Ok(mut state) = lock.0.lock() {
-                let _ = state.set_dock_visible(false, |show| apply_macos_dock_policy(app, show));
-            };
-        }
-        return Err(err.to_string());
-    }
+    window.show().map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
     sync_windows_webview_surface(window);
     if focus {
@@ -228,38 +173,32 @@ fn reveal_window_on_main(
     Ok(())
 }
 
-fn hide_window_on_main(app: &AppHandle, window: &tauri::WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "macos")]
-    if window.label() == "main" {
-        let should_show_dock = window.is_visible().unwrap_or(false);
-        let lock = app.state::<MainWindowLock>();
-        let mut state = lock
-            .0
-            .lock()
-            .map_err(|_| "Cannot lock main window state".to_string())?;
-        let _ = state.set_dock_visible(should_show_dock, |show| apply_macos_dock_policy(app, show));
+fn hide_window_on_main(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())
+}
+
+fn show_main_window_on_main(app: &AppHandle) -> Result<bool, String> {
+    let should_show = app
+        .state::<MainWindowLock>()
+        .0
+        .lock()
+        .map_err(|_| "Cannot lock main window state".to_string())?
+        .request_reveal();
+    if !should_show {
+        return Ok(true);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
-    Ok(())
+    let Some(window) = app.get_webview_window("main") else {
+        return Err("Window `main` not found".to_string());
+    };
+    reveal_window_on_main(&window, true)?;
+    let _ = app.emit_to("main", "center-reveal-requested", ());
+    Ok(true)
 }
 
 fn show_main_window(app: &AppHandle) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let should_show = app_handle
-            .state::<MainWindowLock>()
-            .0
-            .lock()
-            .map(|mut state| state.request_reveal())
-            .unwrap_or(true);
-        if !should_show {
-            return;
-        }
-        if let Some(window) = app_handle.get_webview_window("main") {
-            let _ = reveal_window_on_main(&app_handle, &window, true);
-        }
+        let _ = show_main_window_on_main(&app_handle);
     });
 }
 
@@ -1037,8 +976,9 @@ fn main_window_ready(app: AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn show_center_window(app: AppHandle) {
-    show_main_window(&app);
+fn show_center_window(app: AppHandle) -> Result<bool, String> {
+    let app_handle = app.clone();
+    run_on_main_sync(&app, move || show_main_window_on_main(&app_handle))
 }
 
 #[tauri::command]
@@ -1054,7 +994,7 @@ fn show_native_window(
         let Some(target) = resolve_target_window(&app_handle, window, label.clone()) else {
             return Err(format!("Window `{}` not found", label.unwrap_or_default()));
         };
-        reveal_window_on_main(&app_handle, &target, focus)?;
+        reveal_window_on_main(&target, focus)?;
         Ok(true)
     })
 }
@@ -1070,7 +1010,7 @@ fn hide_native_window(
         let Some(target) = resolve_target_window(&app_handle, window, label) else {
             return Ok(true);
         };
-        hide_window_on_main(&app_handle, &target)?;
+        hide_window_on_main(&target)?;
         Ok(true)
     })
 }
@@ -1685,58 +1625,5 @@ mod tests {
             "--hidden".into()
         ]));
         assert!(!should_ignore_relaunch(&["PinNote.exe".into()]));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn dock_policy_cache_only_updates_when_apply_succeeds() {
-        let mut state = MainWindowState::default();
-        let mut applied = Vec::new();
-        assert_eq!(
-            state.set_dock_visible(false, |show| {
-                applied.push(show);
-                Ok::<(), &str>(())
-            }),
-            Ok(false)
-        );
-        assert!(applied.is_empty());
-
-        assert_eq!(
-            state.set_dock_visible(true, |show| {
-                applied.push(show);
-                Err("policy failed")
-            }),
-            Err("policy failed")
-        );
-        assert_eq!(applied, vec![true]);
-        assert!(!state.dock_visible);
-
-        assert_eq!(
-            state.set_dock_visible(true, |show| {
-                applied.push(show);
-                Ok::<(), &str>(())
-            }),
-            Ok(true)
-        );
-        assert_eq!(applied, vec![true, true]);
-        assert!(state.dock_visible);
-
-        assert_eq!(
-            state.set_dock_visible(false, |show| {
-                applied.push(show);
-                Err("hide failed")
-            }),
-            Err("hide failed")
-        );
-        assert!(state.dock_visible);
-
-        assert_eq!(
-            state.set_dock_visible(false, |show| {
-                applied.push(show);
-                Ok::<(), &str>(())
-            }),
-            Ok(true)
-        );
-        assert!(!state.dock_visible);
     }
 }

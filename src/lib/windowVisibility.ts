@@ -19,9 +19,9 @@ export type CreatedWindowLike = {
 
 const DEFAULT_CREATE_TIMEOUT_MS = 10000;
 
-function isMissingNativeCommand(error: unknown) {
+export function isMissingNativeCommand(error: unknown) {
   const message = error instanceof Error ? error.message : String(error ?? '');
-  return /not found|unknown command/i.test(message);
+  return /command\s+.*not found|unknown command|__TAURI_INTERNALS__/i.test(message);
 }
 
 /** Includes overflowed tabs so they can take a slot when another note leaves. */
@@ -33,9 +33,9 @@ export function setDesktopVisibility(shown: boolean) {
 }
 
 /**
- * Show a native window atomically on the Rust main thread (macOS Dock sync + unminimize + show +
- * Windows WebView2 surface refresh + optional focus). Falls back to JS Window API when running
- * against browser mocks that do not implement the custom command.
+ * Show a native window atomically on the Rust main thread (unminimize + show +
+ * Windows WebView2 surface refresh + optional focus). Falls back to JS Window API only when
+ * running against browser/test mocks that do not implement the custom command.
  */
 export async function showNativeWindow(win: NativeWindowLike, focus = false) {
   const handled = await invoke<boolean>('show_native_window', { label: win.label, focus }).catch(error => {
